@@ -2468,8 +2468,9 @@ function awkVerdict(args: string[], scope: Scope): Verdict {
   if (/\bsystem\s*\(/.test(noStrings)) return outwardClassify("awk that runs commands");
   // A single `|` outside strings and regexes always pipes into a command in awk; `||` is a
   // comparison. Only a print or printf statement redirects: elsewhere `>` is a comparison
-  // (`$3 > max`, `NR > 10`) and must not invent a file write.
-  const scan = program.replace(/\/(?:[^/\\\n]|\\.)+\//g, "//");
+  // (`$3 > max`, `NR > 10`) and must not invent a file write. Keep double-quoted strings intact
+  // so Unix paths inside `"..."` are not eaten as `/regex/` literals.
+  const scan = program.replace(/"(?:[^"\\]|\\.)*"|\/(?:[^/\\\n]|\\.)+\//g, (m) => (m[0] === '"' ? m : "//"));
   // Walk outside double-quoted strings so `||` or `>` inside printed text never matches.
   let inStr = false;
   let masked = "";
