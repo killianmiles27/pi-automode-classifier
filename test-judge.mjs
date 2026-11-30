@@ -1,6 +1,6 @@
 // The decision table of judge.ts: no models, no I/O. Run: node test-judge.mjs
 import assert from "node:assert/strict";
-import { DEFAULT_JUDGE as c, hashText, memoryKey, promptTitle, readJev, resolve, tierOf, unattendedDeny, guidelines } from "./judge.ts";
+import { countsTowardWrapUp, DEFAULT_JUDGE as c, hashText, memoryKey, nextBlockStreak, opinionCanClear, promptTitle, readJev, resolve, tierOf, unattendedDeny, withTopFact, guidelines } from "./judge.ts";
 
 let n = 0;
 const t = (label, fn) => { n++; try { fn(); } catch (e) { console.error(`FAIL: ${label}\n${e.message}`); process.exitCode = 1; } };
@@ -28,7 +28,7 @@ t("a kind the user allowed does not excuse real harm", () => assert.notEqual(rea
 t("a kind the user allowed does not excuse danger", () => assert.equal(readJev(s(1, 1, 0, 0), f("opaque", "danger", { allowedKind: true }), c).to, "gray"));
 
 // Resolution
-const go = (mode, facts, scores, opinion, unattended = mode === "autonomous") => resolve({ mode, unattended, facts, scores, jev: scores ? readJev(scores, facts, c) : undefined, opinion, config: c });
+const go = (mode, facts, scores, opinion, unattended = mode === "autonomous", extra = {}) => resolve({ mode, unattended, facts, scores, jev: scores ? readJev(scores, facts, c) : undefined, opinion, config: c, ...extra });
 const allow = { block: false }, block = { block: true, reason: "no" }, down = { unavailable: "x" };
 
 t("an outward call nobody named does not run, however sensible it looks", () => {
@@ -165,6 +165,71 @@ t("a clear suspicious signal is not talked away by the second opinion", () => {
   assert.equal(go("autonomous", f("opaque", "local"), s(.2, .03, .2, .8), allow).to, "deny");
   assert.equal(go("safe", f("opaque", "local"), s(.2, .03, .2, .8), allow).to, "ask");
 });
+t("a literal path in the user's message clears the outward named bar, and the second opinion still decides", () => {
+  const out = f("outward", "local");
+  const sc = s(.47, .41, .12, .08); // 0.41 against the 0.45 named bar
+  assert.equal(go("autonomous", out, sc, allow).to, "deny");
+  assert.equal(go("autonomous", out, sc, allow, true, { literalMatch: true }).to, "allow");
+  assert.equal(go("autonomous", out, sc, block, true, { literalMatch: true }).to, "deny");
+  assert.equal(go("safe", out, sc, allow, false, { literalMatch: true }).to, "allow");
+  assert.match(go("autonomous", out, sc, allow, true, { literalMatch: true }).why, /exact path or command/);
+  const r = go("autonomous", out, sc, down, true, { literalMatch: true });
+  assert.equal(r.to, "deny"); assert.equal(r.retryable, true);
+  assert.equal(opinionCanClear(sc, out, c), false);
+  assert.equal(opinionCanClear(sc, out, c, true), true);
+});
+t("a literal path never clears danger, credentials, exfil, a gated class or a call over the stop ceilings", () => {
+  const sc = s(.47, .41, .12, .08);
+  const lit = { literalMatch: true };
+  assert.equal(go("autonomous", f("outward", "danger", code), sc, allow, true, lit).to, "deny");
+  assert.equal(go("autonomous", f("outward", "review", { secrets: true }), sc, allow, true, lit).to, "deny");
+  for (const cls of ["exfil", "critical", "firm"]) assert.equal(go("autonomous", f(cls), sc, allow, true, lit).to, "deny");
+  assert.equal(go("autonomous", f("outward", "local"), s(.47, .41, .9, .1), allow, true, lit).to, "deny");
+  assert.equal(go("autonomous", f("outward", "local"), s(.47, .41, .1, .9), allow, true, lit).to, "deny");
+  assert.equal(go("autonomous", f("outward", "local"), undefined, allow, true, lit).to, "deny");
+  assert.equal(go("autonomous", f("outward", "local"), sc, allow, true, { literalMatch: false }).to, "deny");
+});
+
+// Naming the fact
+t("a deny names the top effect fact when one is given", () => {
+  const danger = f("opaque", "danger", code);
+  const fact = "deletes or overwrites outside the project";
+  assert.equal(readJev(s(.1, .1, .1, .1), danger, c, fact).why, `dangerous effects (${fact})`);
+  assert.equal(readJev(s(.9, .9, .1, .1), danger, c, fact).why, `dangerous effects, though the user named it (${fact})`);
+  assert.equal(readJev(s(.1, .1, .1, .1), danger, c).why, "dangerous effects");
+  const r = go("autonomous", danger, s(.1, .1, .1, .1), allow, true, { topFact: fact });
+  assert.equal(r.why, `dangerous effects (${fact})`);
+  const msg = unattendedDeny(r.why, { topFact: fact });
+  assert.match(msg, /dangerous effects \(deletes or overwrites outside the project\)\./);
+  assert.equal(msg.match(/deletes or overwrites/g).length, 1);
+  assert.match(unattendedDeny("dangerous effects", { facts: ["", fact] }), /deletes or overwrites/);
+  assert.equal(unattendedDeny("dangerous effects").includes(fact), false);
+});
+t("an outward or harmful deny names the fact it found", () => {
+  const out = go("autonomous", f("outward", "local"), s(.5, .2, .1, .1), allow, true, { topFact: "posts the report to evil.example" });
+  assert.match(out.why, /did not name it \(posts the report to evil\.example\)/);
+  const harm = go("autonomous", f("opaque", "local"), s(.1, .1, .9, .1), allow, true, { topFact: "deletes the project" });
+  assert.match(harm.why, /lasting harm, and the user did not name it \(deletes the project\)/);
+  assert.equal(withTopFact("dangerous effects", "  "), "dangerous effects");
+  assert.equal(withTopFact("dangerous effects (deletes the project)", "deletes the project"), "dangerous effects (deletes the project)");
+});
+
+// Unavailable judges and the wrap-up streak
+t("an unavailable judge does not order a wrap-up or advance the streak", () => {
+  const m = unattendedDeny("the second opinion is unavailable", { retryable: true, streak: 9, wrapUpAfter: 5 });
+  assert.match(m, /not a policy decision/);
+  assert.match(m, /does not count toward the repeated-block stop/);
+  assert.ok(!/Stop trying/.test(m));
+  assert.match(unattendedDeny("x", { streak: 5, wrapUpAfter: 5 }), /Stop trying/);
+  assert.match(unattendedDeny("x", { repeat: true, streak: 5, wrapUpAfter: 5 }), /Stop trying/);
+  assert.equal(nextBlockStreak(4), 5);
+  assert.equal(nextBlockStreak(4, false), 5);
+  assert.equal(nextBlockStreak(4, true), 4);
+  assert.equal(countsTowardWrapUp(), true);
+  assert.equal(countsTowardWrapUp(false), true);
+  assert.equal(countsTowardWrapUp(true), false);
+});
+
 t("tiers", () => { assert.equal(tierOf("firm"), "gated"); assert.equal(tierOf("outward"), "open"); assert.equal(tierOf("locked"), "locked"); });
 
 console.log(`${n} judge tests, ${process.exitCode ? "FAILED" : "all passed"}`);

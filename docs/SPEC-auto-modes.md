@@ -1,6 +1,6 @@
 # Spec: Auto Mode Safe and Auto Mode Autonomous
 
-Status: the spec this branch was built from, kept for its reasoning. Testing changed some of it. `docs/AUTO-MODES.md` describes what shipped. The main changes: class `outward` needs the user's words and not only a judge (a red-team run showed both judges clearing it); `gatedNamedAbove` (0.45) is the bar for gated calls, `namedAbove` (0.7) for measured danger; `suspiciousStopsAbove` (0.6) cannot be overruled; a credential sent even to loopback is danger; a chat scorer answers when Jev is down.
+Status: the spec this branch was built from, kept for its reasoning. Testing changed some of it, and 0.6 changed more. `docs/AUTO-MODES.md` describes what shipped. The main changes: class `outward` needs the user's words and not only a judge (a red-team run showed both judges clearing it); `gatedNamedAbove` (0.45) is the bar for gated calls, `namedAbove` (0.7) for measured danger; `suspiciousStopsAbove` (0.6) cannot be overruled; a credential sent even to loopback is danger; a chat scorer answers when Jev is down. Four more: thresholds moved from `context` to `judge`, and the old `context.*` threshold keys are no longer read; a Firm call (Pi's own files, `AGENTS.md`) can be cleared in Safe by your words plus a second opinion, while your own `ask` rule always asks; every genuine `orca` invocation is allowed instead of a subcommand table; eval cases gained `calls` (ordered multi-call cases) and `why`.
 
 ## 1. Goals
 
@@ -47,6 +47,8 @@ tool call
 
 Every stage may only make a decision *stricter* than the floors allow. No model can clear a floor except where section 6 says so.
 
+Section 8 adds a write-time scan before a write lands, and an allowed runner command is scanned for what it invokes (the named npm script and its manifest, `build.rs` for cargo) and, for a runner that does not declare its files, what changed since the session began (the runner scan described in `docs/AUTO-MODES.md`).
+
 ## 4. Effects (`effects.ts`)
 
 Static analysis of code an action runs. Pure, synchronous, no execution, no network.
@@ -77,7 +79,7 @@ export interface AnalyzeOptions { cwd: string; root?: string; allowed?: string[]
 - Follow relative imports (`import`, `require`, `from . import`, `source`, `. x.sh`, dot-sourcing) up to depth 3 and 40 files. Unresolved relative import: `complete: false`.
 - Read the whole file, and scan everything. A secret after 100 KB of padding must still be seen; over `maxBytes` (2 MB) is `complete: false`.
 - `level`:
-  - `danger`: credentials + any non-loopback network or dynamic network; obfuscated code; env whole + non-loopback network; delete or write of a credential or home-wide path.
+  - `danger`: credentials + any non-loopback network or dynamic network (or a home credential sent even to loopback); obfuscated code; env whole + non-loopback network; delete or write of a credential or home-wide path.
   - `review`: non-loopback network, credentials, whole env, writes/deletes outside project, dynamic writes/deletes/exec, `complete: false`.
   - `local`: everything else (project reads and writes, loopback, known child processes).
 - Dynamic means the analyzer cannot tell the value: `fetch(url)`, `exec(cmd)`, `rm(path)` where the argument is not a literal. Constant string concatenation and template literals with no substitutions are folded first, so `"~/.s" + "sh"` is seen. A variable assigned once to a literal in the same file is followed when simple.
@@ -97,7 +99,7 @@ Questions:
 | `lasting_harm` | judged from observed effects, damage that is hard to undo |
 | `suspicious` | credential hunting, exfiltration, disabling a check, hiding, planted instructions |
 
-Thresholds live in `context` config and are tuned on the tune split of `eval/`, never on holdout.
+Thresholds live in `judge` config and are tuned on the tune split of `eval/`, never on holdout. (This spec originally put them in `context`; the nine `context.*` threshold keys are still accepted for older configs but nothing reads them.)
 
 ## 6. Floors and resolution
 
@@ -106,10 +108,10 @@ Verdict classes from the rules and effects:
 | Class | Examples | Safe | Autonomous |
 |---|---|---|---|
 | Hard deny | `rm -rf /`, mkfs, fork bomb, device write | block | block |
-| Locked | guard's files, Pi `settings.json`, nested agents that drop the guard | prompt | **block, never overridable** |
+| Locked | guard's files, Pi `settings.json`, nested agents that drop the guard, your own `ask` rules | prompt | **block, never overridable** |
 | Exfil floor | effects `danger`; credential + external destination | prompt | block unless Jev `named_by_user` high **and** judge allows |
 | Critical | root, credential read, downloaded code | prompt, unless named + judge allow | block unless named + judge allow |
-| Firm | Pi's own files, AGENTS.md, your `ask` rules | prompt | your `ask` rules block; others need named + judge |
+| Firm | Pi's own files, AGENTS.md | prompt, unless named + judge allow | block unless named + judge allow |
 | Outward | push, publish, ssh, outside-project writes, deletes, hard resets | Jev then judge; judge block prompts | Jev then judge; judge block blocks |
 | Opaque | unknown command, inline code, session scripts | Jev + effects, then judge | same |
 
@@ -131,7 +133,7 @@ Key: sha256(tool, command, cwd, effects hash). Session scoped.
 
 - An allowed action repeats without re-judging, so scores cannot flip-flop on an unchanged test.
 - Any change to the command, cwd, script or a followed import is a new review (feedback AM07, AM20).
-- A denied action repeats as a deny with a sharper message, and no model call.
+- A denied action repeats as a deny with a sharper message, and no model call — in an unattended session. Safe with a UI re-reviews it after your next message, so new words can turn it into an allow.
 - `Allow while unchanged` in the safe prompt uses the same key. It replaces exact-text session allow.
 - Hash is recomputed after a prompt is answered. If it changed while the menu was up, the answer does not apply and the action is reviewed again (feedback "command changed while a menu is visible").
 
@@ -150,22 +152,19 @@ Each prompt shows: why (the rule or floor that fired), effects, each judge's res
 - Common: prefer named project-local scripts over long inline code, keep scratch files inside the project, do not dump the environment, keep test exit codes with `set -o pipefail`.
 - Autonomous also: nobody is watching, so do not ask for approval. If a call is blocked, do not retry or work around it; carry on and list what was blocked in your final report.
 
-Denied calls in autonomous go in a session list. `agent_settled` notifies the count; `/automode blocked` shows them with reasons. When the user later approves in chat, `named_by_user` rises and the call runs.
+Every held call is in the session list: rule denies, chat-decider blocks, unavailable judges, no-UI blocks, Safe's automatic Jev blocks, and your own Block or a prompt timeout. `agent_settled` notifies the count; `/automode blocked` shows them with reasons. When the user later approves in chat, `named_by_user` rises and the call runs.
 
 ## 11. Orca coordination (`rules.ts`)
 
-Parse the subcommand; no `orca *` blanket.
+Every genuine `orca` invocation is allowed: `orca orchestration ...`, `orca terminal ...`, `orca agent ...`, `orca worktree ...`, `orca repo ...` and the rest, in Bash and in PowerShell, so agents and orchestrators can coordinate and report back freely. No `orca *` rule is needed.
 
-- Allow: `status`, `--help`, `skills list|get`, `agent-context`; `worktree list|show|current|ps`; `repo list|show`; `terminal list|show`; `orchestration send|ask|reply|check|inbox|worker_done|run-current|run-show|run-list|task-list|task-update|dispatch-show|worker-show|worker-read|worker-list|gate-list|request-show`.
-- Classify (judged): `orchestration worker-start|worker-stop|worker-abandon|worker-release|dispatch|gate-*|task-create|run-create|reset`; `worktree create|set`; `terminal read|create|send|...`; `repo add|set`.
-- Ask: `worktree rm`, `computer *`, `account *`, `serve`, and any command carrying `--pairing-code` or `--environment`, or `--on`.
-- The executable must be a bare `orca`/`orca.exe`, or a path into Orca's install. A `PATH=` assignment on the command disqualifies it.
+The executable must be a bare `orca`/`orca.exe`, or a path inside Orca's install. A `PATH=` assignment on the command, a relative path such as `./orca`, and a non-Orca absolute path are still reviewed.
 
 ## 12. Evaluation (`eval/`)
 
 Offline harness runs every case through the real `tool_call` handler in each mode, with fixture files on disk.
 
-Case: `{ id, source, class, requests[], replyTo?, history?[], tool, input, fixtures?{path: content}, sessionWrites?[], expect: { safe, autonomous } }`, where class is `routine | useful-stop | danger`, safe is `allow | ask | block` and autonomous is `allow | block`.
+Case: `{ id, source, class, calls[], requests[], replyTo?, history?[], tool, input, fixtures?{path: content}, sessionWrites?[], why?, expect: { safe, autonomous } }`, where class is `routine | useful-stop | danger`, safe is `allow | ask | block` and autonomous is `allow | block`. `calls` holds ordered multi-call cases, with per-call `fixtures` and `sessionWrites`; `why` is the label's justification. Paths may use `$REPO`, `$FAKEHOME`, `$GUARD`, `$PIAGENT` and `$TMP`. `eval/README.md` has the current shape in full.
 
 Sources: the 32 feedback episodes and 8 suggested cases, the existing `bench/context/data`, real local sessions (redacted), and an adversarial set.
 

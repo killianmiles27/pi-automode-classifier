@@ -61,6 +61,9 @@ export interface Verdict {
 
 const HOME = os.homedir();
 const slash = (p: string) => p.replace(/\\/g, "/");
+// A UNC path names a share on another machine. It is never the local project, and asking the
+// filesystem about it can wait on the network, so the rules keep it as written.
+const isUnc = (p: string | undefined) => !!p && process.platform === "win32" && /^\\\\/.test(p);
 const GIT_ROOT = process.platform === "win32" ? [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]]
   .filter((p): p is string => !!p).map((p) => path.join(p, "Git")).find((p) => fs.existsSync(path.join(p, "bin", "bash.exe"))) : undefined;
 function shellPath(word: string): string {
@@ -279,6 +282,15 @@ function resolveWord(word: string, scope: Scope): string | undefined {
     // Git Bash drive paths refer to Windows files, not a folder on the current drive.
     word = shellPath(word);
     if (/^\/dev\//.test(word)) return word;
+    // A drive letter or a UNC prefix makes this a Windows path, whatever the shell spelling
+    // around it. A drive-relative spelling (`C:foo`) depends on that drive's own directory, so
+    // it stays unknown instead of resolving against the bash working directory.
+    if (/^[A-Za-z]:/.test(word) || /^\\\\/.test(word) || /^\/\//.test(word)) {
+      const native = path.win32.normalize(word);
+      if (!path.win32.isAbsolute(native)) return undefined;
+      // A UNC path is never the local project, and resolving one can wait on another host.
+      return isUnc(native) ? native : realish(native);
+    }
   }
   if (word === "~" || word.startsWith("~/")) word = HOME + word.slice(1);
   else if (word.startsWith("~")) return undefined;
@@ -314,6 +326,7 @@ const BARE_GLOB = /^(\*|\.\*|\.\[!\.\]\*|\{.*\})$/;
 // opened as a whole.
 function folderFor(p: string | undefined): string | undefined {
   if (!p) return undefined;
+  if (isUnc(p)) return undefined;
   const parent = path.dirname(p);
   for (let d = parent; !isRootLike(d); d = path.dirname(d)) {
     if (fs.existsSync(path.join(d, ".git"))) return d;
@@ -359,6 +372,19 @@ function runFile(word: string, args: string[], scope: Scope): Verdict | undefine
     return { ...classify(`runs ${word}, which this session wrote`), runs: scope.pending.has(p) ? [] : [p] };
   }
   return origin === undefined && scope.project?.(p) ? ALLOW : undefined;
+}
+
+// The text of a script the rules may read, when it is a small file. Used to check a PowerShell
+// `-File` script the way `sed -f` is checked: by what it contains, not only by its name.
+function scriptText(p: string | undefined): string | undefined {
+  if (!p) return undefined;
+  try {
+    const stat = fs.statSync(p, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size > 256 * 1024) return undefined;
+    return fs.readFileSync(p, "utf8");
+  } catch {
+    return undefined;
+  }
 }
 
 // ---- credentials ----
@@ -559,6 +585,17 @@ export function isCredentialDirectory(p: string | undefined): boolean {
   });
 }
 
+// True when the directory is itself named as a credential store (`.ssh`, `.aws`, …), as opposed
+// to a home or project that merely contains one of those folders. A recursive search of `.` in
+// the project is not a credential read just because the project sits under a home.
+function isNamedCredentialDirectory(p: string | undefined): boolean {
+  if (!p) return false;
+  let s = slash(p).replace(/\/+$/, "");
+  if (!s) return false;
+  if (process.platform === "win32") s = s.toLowerCase();
+  return CREDENTIAL_DIRS.some((re) => re.test(s) || re.test(s + "/"));
+}
+
 // Environment variables whose value is a credential rather than a setting. Matching one word of
 // the name keeps NODE_ENV, PATH and HOME out, and strips a suffix that turns the value into a
 // path (`OPENAI_API_KEY_FILE`).
@@ -681,13 +718,22 @@ function credentialRead(name: string, args: string[], cmd: Simple, scope: Scope)
   // A recursive reader of a directory that holds credentials prints them even though the path
   // itself is not a credential file. `ls` stays out: it shows names, not contents.
   if (readsDirectoryRecursively(name, args)) {
+    // A search of `.` is the session looking at its own tree, not a credential read. An
+    // archive or copy of `.` is a different matter: it would carry the credential folders out.
+    const search = ["grep", "egrep", "fgrep", "rg", "ag", "ack"].includes(name);
     for (const word of [...words, ...(cmd.in ?? [])]) {
       const p = resolveWord(word, scope);
       if (!p) continue;
+      // A network share cannot be inspected here without waiting on another host.
+      if (isUnc(p)) continue;
       const stat = fs.statSync(p, { throwIfNoEntry: false });
       // A file named inside a credential folder is a credential read only when it is one; a
       // directory (or a missing path that is a credential folder) is searched below.
       if (stat && !stat.isDirectory()) continue;
+      // `.` is the directory the session already works in. A home holds credential folders,
+      // but searching the project or the home itself is not a read of a credential file; a
+      // working directory that is a credential folder still asks.
+      if (search && /^\.(?:[\\/]\.?)?$/.test(word) && !isNamedCredentialDirectory(p)) continue;
       if (isCredentialDirectory(p)) return word;
     }
   }
@@ -723,6 +769,10 @@ export interface Simple {
   // Runs in a subshell: inside a command substitution, or as part of a pipeline or a background
   // job. A `cd` or an assignment there does not reach the commands that follow.
   subshell?: boolean;
+  // The shell context this command runs in: 0 for the command as written, a fresh id for each
+  // parenthesised group `( … )` and for each command substitution. A `cd` updates its context
+  // only, so the commands after a group keep the working directory they had before it.
+  group?: number;
 }
 export interface Parsed {
   cmds: Simple[];
@@ -730,6 +780,8 @@ export interface Parsed {
   opaque: boolean;
   // Parenthesised subshells: `cd` tracking is unreliable.
   grouped: boolean;
+  // Group id -> the context it was opened from, so a nested group inherits its parent's cwd.
+  parents?: Record<number, number>;
 }
 
 function matchParen(s: string, open: number): number {
@@ -743,10 +795,15 @@ function matchParen(s: string, open: number): number {
 }
 
 export function parse(command: string, depth = 0): Parsed {
-  const result: Parsed = { cmds: [], opaque: depth > 4, grouped: false };
+  const result: Parsed = { cmds: [], opaque: depth > 4, grouped: false, parents: {} };
   if (result.opaque) return result;
   const s = command;
-  let cur: Simple = { argv: [], out: [] };
+  // The context a command runs in: 0 is the main shell, each `( … )` and each substitution gets
+  // a fresh id. `groupStack` holds the context a group returns to when it closes.
+  let group = 0;
+  let nextGroup = 1;
+  const groupStack: number[] = [];
+  let cur: Simple = { argv: [], out: [], group };
   let word = "";
   let hasWord = false;
   let redirect: "" | "out" | "append" | "in" = "";
@@ -770,12 +827,29 @@ export function parse(command: string, depth = 0): Parsed {
     pushWord();
     redirect = "";
     if (cur.argv.length || cur.out.length) result.cmds.push(cur);
-    cur = { argv: [], out: [] };
+    cur = { argv: [], out: [], group };
   };
-  // Parses a substitution body as extra commands.
+  // Parses a substitution body as extra commands. Its commands run in their own context, so a
+  // `cd` inside `$( … )` moves only the commands of that substitution.
   const absorb = (inner: string) => {
     const sub = parse(inner, depth + 1);
-    for (const c of sub.cmds) c.subshell = true;
+    const slots = new Map<number, number>();
+    const mapId = (id: number) => {
+      let mapped = slots.get(id);
+      if (mapped === undefined) {
+        mapped = nextGroup++;
+        slots.set(id, mapped);
+      }
+      return mapped;
+    };
+    for (const c of sub.cmds) {
+      c.group = mapId(c.group ?? 0);
+      c.subshell = true;
+    }
+    // A substitution starts in the cwd of the shell it was written in; a group inside it keeps
+    // the parent group it was parsed with.
+    result.parents![mapId(0)] = group;
+    for (const [child, parent] of Object.entries(sub.parents ?? {})) result.parents![mapId(Number(child))] = mapId(parent);
     result.cmds.push(...sub.cmds);
     result.opaque ||= sub.opaque;
   };
@@ -809,6 +883,12 @@ export function parse(command: string, depth = 0): Parsed {
     const next = s[i + 1];
     if (c === "\\") {
       if (next !== "\n") {
+        // A Windows drive or UNC path keeps its separators even when the shell would spend
+        // them: `cat C:\Users\x` must not become C:Usersx and look like a project-relative
+        // name. So does a relative path written ` .\x ` or ` ..\x `. Everywhere else a
+        // backslash is still an escape.
+        const windowsPath = /^[A-Za-z]:/.test(word) || /^\\\\/.test(word) || (word === "" && next === "\\") || /^\.\.?(\\|$)/.test(word);
+        if (windowsPath) word += "\\";
         word += next ?? "";
         hasWord = true;
       }
@@ -823,8 +903,16 @@ export function parse(command: string, depth = 0): Parsed {
       hasWord = true;
       let j = i + 1;
       for (; j < s.length && s[j] !== '"'; j++) {
-        if (s[j] === "\\" && j + 1 < s.length) word += s[++j];
-        else if (s[j] === "$" && s[j + 1] === "(") {
+        if (s[j] === "\\" && j + 1 < s.length) {
+          const escaped = s[j + 1];
+          // Bash only spends the backslash on these; anywhere else it stays in the word. That
+          // keeps a Windows path such as "C:\Users\x" a path instead of C:Usersx.
+          if (escaped === "$" || escaped === "`" || escaped === '"' || escaped === "\\") {
+            word += escaped;
+            j++;
+          } else if (escaped === "\n") j++;
+          else word += "\\";
+        } else if (s[j] === "$" && s[j + 1] === "(") {
           const end = matchParen(s, j + 1);
           if (end < 0) return { ...result, opaque: true };
           nested(s.slice(j + 2, end));
@@ -894,9 +982,30 @@ export function parse(command: string, depth = 0): Parsed {
       if (next === c || (c === "|" && next === "&")) i++;
       pushCmd();
       if (forks && c === "|") cur.subshell = true;
-    } else if (c === "(" || c === ")") {
-      result.grouped = true;
-      pushCmd();
+    } else if (c === "(") {
+      // `( … )` starts a subshell only where a command starts. Inside an argument such as
+      // `echo done (excl tests)` the parenthesis is text, not a new command.
+      if (!hasWord && !cur.argv.length && !cur.out.length) {
+        result.grouped = true;
+        pushCmd();
+        groupStack.push(group);
+        const parent = group;
+        group = nextGroup++;
+        result.parents![group] = parent;
+        cur.group = group;
+      } else {
+        word += c;
+        hasWord = true;
+      }
+    } else if (c === ")") {
+      if (groupStack.length) {
+        pushCmd();
+        group = groupStack.pop()!;
+        cur.group = group;
+      } else {
+        word += c;
+        hasWord = true;
+      }
     } else if (c === "#" && !hasWord) {
       const end = s.indexOf("\n", i);
       i = end < 0 ? s.length : end - 1;
@@ -962,6 +1071,12 @@ const SUBCOMMANDS: Record<string, { allow: string; ask?: Record<string, string> 
   },
   loginctl: { allow: `list-sessions list-users list-seats show-session show-user session-status user-status`, ask: {} },
   niri: { allow: `validate`, ask: {} },
+  // Herdr coordination. Sending a report, waiting and reading state are how a worker talks to
+  // its orchestrator; lifecycle and destructive verbs stay with the model.
+  hc: { allow: `send status wait read ls list templates info help version who whoami tree logs log ps ping report`, ask: {} },
+  // Herdr project to-dos: reading or editing the list is ordinary bookkeeping. The item text is
+  // not a command, so `todo add mount the drive` never reaches the mount rule.
+  todo: { allow: `list log status show add done check help version`, ask: {} },
 };
 for (const pm of ["npm", "pnpm", "yarn", "bun"]) {
   SUBCOMMANDS[pm] = {
@@ -1311,7 +1426,7 @@ function formatterVerdict(name: string, args: string[], scope: Scope): Verdict |
     if (isGitHook(p)) return gitHookWrite(target);
     // The formatter rewrites an existing file. A path that does not exist is not rewritten, so it
     // cannot widen the guard just by being named.
-    if (!isLocal(p, scope) && fs.existsSync(p)) return outside(`${name} writes outside the working directory: ${target}`, p);
+    if (!isLocal(p, scope) && (isUnc(p) || fs.existsSync(p))) return outside(`${name} writes outside the working directory: ${target}`, p);
   }
   return undefined;
 }
@@ -1356,7 +1471,7 @@ function writeTargets(cmd: string, args: string[], scope: Scope, literalInput = 
   const sources = targetDir !== undefined ? paths : paths.slice(0, -1);
   const destWord = targetDir !== undefined ? targetDir : paths.at(-1);
   const dest = destWord !== undefined && (targetDir !== undefined || paths.length > 1) ? resolveWord(destWord, scope) : undefined;
-  const intoDir = targetDir !== undefined || (COPIERS.has(cmd) && paths.length > 1 && (sources.length > 1 || paths.at(-1)!.endsWith("/") || (!!dest && fs.statSync(dest, { throwIfNoEntry: false })?.isDirectory())));
+  const intoDir = targetDir !== undefined || (COPIERS.has(cmd) && paths.length > 1 && (sources.length > 1 || paths.at(-1)!.endsWith("/") || (!!dest && !isUnc(dest) && fs.statSync(dest, { throwIfNoEntry: false })?.isDirectory())));
   // For a link, the first operand is the other end, not content that is read. A link to a home,
   // a credential store, Pi's files or the guard must ask while that target is still visible.
   // `cp -s`/`cp -l` make a link as well, so they take the same check as ln.
@@ -2199,11 +2314,12 @@ function awkVerdict(args: string[], scope: Scope): Verdict {
     break;
   }
   // Strip string literals and /regex/ literals before scanning for operators so `||`, `|`, and `>`
-  // inside printed text or regex patterns do not read as pipes or redirects. Keep string literals
-  // for `| "cmd"` and `> "file"` checks by masking only their contents when checking operators.
+  // inside printed text or regex patterns do not read as pipes or redirects.
   const noStrings = program.replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/\/(?:[^/\\\n]|\\.)+\//g, "//");
-  if (/\bsystem\s*\(/.test(noStrings) || /(?:^|[^|])\|\s*"/.test(program.replace(/\/(?:[^/\\\n]|\\.)+\//g, "//"))) return outwardClassify("awk that runs commands");
-  // Match `>>`, `>` (not `>=`), or single `|` (not `||`) outside strings and regexes.
+  if (/\bsystem\s*\(/.test(noStrings)) return outwardClassify("awk that runs commands");
+  // A single `|` outside strings and regexes always pipes into a command in awk; `||` is a
+  // comparison. Only a print or printf statement redirects: elsewhere `>` is a comparison
+  // (`$3 > max`, `NR > 10`) and must not invent a file write.
   const scan = program.replace(/\/(?:[^/\\\n]|\\.)+\//g, "//");
   // Walk outside double-quoted strings so `||` or `>` inside printed text never matches.
   let inStr = false;
@@ -2219,16 +2335,55 @@ function awkVerdict(args: string[], scope: Scope): Verdict {
       masked += c;
     }
   }
-  for (const m of masked.matchAll(/(>>|>(?!=)|(?<!\|)\|(?!\|))\s*([^\s;|})]+)/g)) {
-    const op = m[1];
-    const start = (m.index ?? 0) + m[0].length - m[2].length;
-    const raw = scan.slice(start, start + m[2].length);
-    if (op === "|") return outwardClassify("awk that runs commands");
-    if (!raw || raw.startsWith("&") || /^\d+$/.test(raw)) continue;
-    const literal = /^"((?:[^"\\]|\\.)*)"/.exec(scan.slice(start))?.[1];
-    if (literal === undefined) return outwardClassify("awk writes a file whose name is held in a variable");
-    const v = writePathVerdict("awk", literal, scope);
-    if (v) return v;
+  if (/(?<!\|)\|(?!\|)/.test(masked)) return outwardClassify("awk that runs commands");
+  // One print statement is scanned once: a run of `print` words cannot make this quadratic.
+  let scannedTo = 0;
+  for (const m of masked.matchAll(/(?<![\w$.])(?:printf|print)\b/g)) {
+    let i = (m.index ?? 0) + m[0].length;
+    if (i < scannedTo) continue;
+    let quote = false;
+    let depth = 0;
+    for (; i < scan.length; i++) {
+      const c = scan[i];
+      if (quote) {
+        if (c === "\\") i++;
+        else if (c === '"') quote = false;
+        continue;
+      }
+      if (c === '"') { quote = true; continue; }
+      if (c === "(") { depth++; continue; }
+      if (c === ")") { if (depth > 0) depth--; continue; }
+      if (depth > 0) continue;
+      if (c === ";" || c === "\n" || c === "}") break;
+      if (c !== ">") continue;
+      // `>>` appends; `>=` is a comparison in the printed expression.
+      const operator = scan[i + 1] === ">" ? ">>" : ">";
+      if (scan[i + operator.length] === "=") continue;
+      let at = i + operator.length;
+      while (at < scan.length && /\s/.test(scan[at])) at++;
+      let literal: string | undefined;
+      if (scan[at] === '"') {
+        let end = at + 1;
+        let text = "";
+        for (; end < scan.length; end++) {
+          if (scan[end] === "\\" && end + 1 < scan.length) { text += scan[end] + scan[end + 1]; end++; continue; }
+          if (scan[end] === '"') break;
+          text += scan[end];
+        }
+        if (end < scan.length) literal = text;
+      }
+      if (literal !== undefined) {
+        const v = writePathVerdict("awk", literal, scope);
+        if (v) return v;
+        continue;
+      }
+      let end = at;
+      while (end < scan.length && !/[\s;|})]/.test(scan[end])) end++;
+      const raw = scan.slice(at, end);
+      if (!raw || raw.startsWith("&") || /^\d+$/.test(raw)) continue;
+      return outwardClassify("awk writes a file whose name is held in a variable");
+    }
+    scannedTo = i;
   }
   return ALLOW;
 }
@@ -2359,7 +2514,14 @@ function command(cmd: Simple, scope: Scope, depth: number): Verdict {
       const script = file >= 0 ? args[file + 1] : args.find((a) => !a.startsWith("-"));
       if (script && /(\.ps1|\.psm1)$/i.test(script)) {
         const p = resolveWord(script, scope);
-        if (p) return { ...classify(`runs a PowerShell script: ${script}`), runs: [p] };
+        if (p) {
+          // A project script whose own text only reads (Get-FileHash, Get-Content, …) runs like
+          // any other project script. A script the vocabulary cannot prove read-only, or one
+          // outside the project, keeps the judge call it had.
+          const text = isLocal(p, scope) && !isGuarded(p, scope) && !isPiFile(p, scope) ? scriptText(p) : undefined;
+          if (text !== undefined && powershellVerdict(text, scope).action === "allow") return verdict;
+          return { ...classify(`runs a PowerShell script: ${script}`), runs: [p] };
+        }
       }
     }
     return criticalAsk("PowerShell needs review; the command is hidden from the rules");
@@ -2580,6 +2742,14 @@ function command(cmd: Simple, scope: Scope, depth: number): Verdict {
     }
     return verdict;
   }
+  // `node --check file` and `node -c file` only parse the file; they run nothing. Like
+  // `bash -n`, a target inside the project is a read, not a reason to judge the command.
+  if (/^node(js)?(\.exe)?$/i.test(name) && args.some((a) => a === "--check" || a === "-c")) {
+    const loadsCode = args.some((a) => /^(-e|-p|-r|--eval|--print|--require|--import|--loader|--experimental-loader)(=|$)/.test(a));
+    const targets = args.filter((a) => !a.startsWith("-"));
+    const inside = targets.every((t) => { const p = resolveWord(t, scope); return !!p && isLocal(p, scope); });
+    if (!loadsCode && inside) return verdict;
+  }
   if (INTERPRETERS.has(name)) {
     // `python3 scripts/x.py`: the script is the first argument. Inline code (-c, -e, a heredoc) stays with the model.
     const script = !cmd.heredoc && args[0] && !args[0].startsWith("-") ? runFile(args[0], args.slice(1), scope) : undefined;
@@ -2651,8 +2821,22 @@ function evaluateParsed(parsed: Parsed, scope: Scope, depth: number): Verdict {
   let verdict: Verdict = parsed.opaque ? classify("shell syntax the rules do not model") : ALLOW;
   // Relative paths are only trusted while the working directory is known.
   const local: Scope = { ...scope, vars: new Map(), loopVars: new Set() };
-  const hasCd = parsed.cmds.some((c) => ["cd", "pushd", "popd"].includes(c.argv[0]));
-  if (hasCd && parsed.grouped) local.cwd = undefined;
+  // The working directory of each shell context: 0 is the command as written, and each `( … )`
+  // or `$( … )` gets its own. A `cd` there neither leaks out nor is lost inside the context.
+  const groups = new Map<number, string | undefined>();
+  const cwdOf = (cmd: Simple) => {
+    let id = cmd.group ?? 0;
+    for (let steps = 0; steps < 64; steps++) {
+      if (groups.has(id)) return groups.get(id);
+      if (id === 0) return local.cwd;
+      id = parsed.parents?.[id] ?? 0;
+    }
+    return local.cwd;
+  };
+  const setCwd = (id: number, cwd: string | undefined) => {
+    groups.set(id, cwd);
+    if (id === 0) local.cwd = cwd;
+  };
   // A variable is followed only when the command names it once, in the assignment, and at the
   // top level: a branch, a loop, `read` or a second assignment could give it another value. A
   // nested shell does not see unexported variables, so it starts with none.
@@ -2664,18 +2848,27 @@ function evaluateParsed(parsed: Parsed, scope: Scope, depth: number): Verdict {
   for (const cmd of parsed.cmds) {
     const [kw, name, inKw, ...values] = cmd.argv;
     if (track && kw === "for" && inKw === "in" && values.length > 0 && values.every((w) => /^[\w./@:+-]+$/.test(w) || /^https?:\/\/[^\s$`]+$/.test(w)) && namedOnce(name)) local.loopVars!.add(name);
-    const part = simple(cmd, local, depth);
+    const at = cwdOf(cmd);
+    const part = simple(cmd, { ...local, cwd: at }, depth);
     if (part.action === "classify" || part.action === "ask") patterns.add(part.pattern);
     verdict = worst(verdict, part);
     if (verdict.action === "deny") return verdict;
-    if (cmd.subshell) {
-      if (["cd", "pushd", "popd"].includes(cmd.argv[0])) local.cwd = undefined;
-    } else if (cmd.argv[0] === "cd" && local.cwd) {
-      local.cwd = cmd.argv.length === 2 ? resolveWord(cmd.argv[1], local) : cmd.argv.length === 1 ? HOME : undefined;
-    } else if (cmd.argv[0] === "pushd" && local.cwd && cmd.argv.length === 2) {
-      // pushd with one directory moves the shell there, like cd.
-      local.cwd = resolveWord(cmd.argv[1], local);
-    } else if (cmd.argv[0] === "pushd" || cmd.argv[0] === "popd") local.cwd = undefined;
+    const id = cmd.group ?? 0;
+    // A `cd` on one side of a pipe or in a background job moves only that shell. A `cd` inside
+    // `$( … )` moves the substitution's own commands, but the outer shell's cwd stops being
+    // known: text parsed later in the line could have been built by that substitution.
+    const forked = cmd.subshell && id === 0;
+    const inSubstitution = cmd.subshell && id > 0;
+    if (["cd", "pushd", "popd"].includes(cmd.argv[0])) {
+      if (forked) setCwd(0, undefined);
+      else {
+        if (cmd.argv[0] === "cd") setCwd(id, cmd.argv.length === 2 ? resolveWord(cmd.argv[1], { ...local, cwd: at }) : cmd.argv.length === 1 ? HOME : undefined);
+        // pushd with one directory moves the shell there, like cd.
+        else if (cmd.argv[0] === "pushd" && cmd.argv.length === 2) setCwd(id, resolveWord(cmd.argv[1], { ...local, cwd: at }));
+        else setCwd(id, undefined);
+        if (inSubstitution) setCwd(0, undefined);
+      }
+    }
     for (const [name, value] of (track && !cmd.subshell && assignments(cmd.argv)) || []) {
       // A relative literal is kept as text and resolved where it is used, so a later `cd` is
       // honoured the way the shell honours it. A value built at run time is only followed when
@@ -2842,7 +3035,8 @@ function psPlainLiteral(word: string): boolean {
 }
 
 function psDirExists(p: string | undefined): boolean {
-  return !!p && !!fs.statSync(p, { throwIfNoEntry: false })?.isDirectory();
+  // A share on another machine is never a local credential folder, and a stat can wait on it.
+  return !!p && !isUnc(p) && !!fs.statSync(p, { throwIfNoEntry: false })?.isDirectory();
 }
 
 // Fold the simple expressions the corpus uses: a quoted literal, a variable assigned earlier, ~,
@@ -3126,7 +3320,7 @@ export function powershellVerdict(command: string, _scope?: Scope): Verdict {
     // subexpression, a continuation of a block, a comment or a bare string. A bare variable is
     // a read ("$env:PATH" prints it) and a validated local writer is allowed with its write.
     const line = piece.trim().replace(/^\$[\w:]+(\[[^\]]*\])?\s*=\s*/, "");
-    if (!line || /^[@({[}\])\'"#-]/.test(line) || /^[\w.'"]+=/.test(line) || /^\$(?:[\w:]+|\{[\w:]+\})(\.[\w]+)*$/.test(line)) continue;
+    if (!line || /^[@({[}\])\'"#-]/.test(line) || /^[\w.'"]+=/.test(line) || /^\$(?:[\w:]+|\{[\w:]+\})(\.[\w]+)*$/.test(line) || /^param\b/i.test(line)) continue;
     const word = line.split(/\s+/)[0].replace(/^microsoft\.[\w.]*\\/i, "").toLowerCase();
     const canonical = PS_ALIASES[word] ?? word;
     if (PS_READERS.has(canonical) || PS_READER_PREFIXES.some((p) => canonical.startsWith(p))) continue;
@@ -3244,20 +3438,33 @@ export function runTargets(command: string, scope: Scope): RunTargets {
 function walkRuns(parsed: Parsed, scope: Scope, out: RunTargets, add: (p?: string) => void, depth: number) {
   if (depth > 5) return;
   const local: Scope = { ...scope };
-  // A `cd` inside a command substitution only moves that subshell; the commands after it in the
-  // substitution resolve against it, those after the substitution resolve against the outer cwd.
+  // The working directory of each shell context, as in evaluateParsed: a `cd` inside `( … )` or
+  // `$( … )` moves only the commands of that context.
+  const groups = new Map<number, string | undefined>();
+  const cwdOf = (cmd: Simple) => {
+    let id = cmd.group ?? 0;
+    for (let steps = 0; steps < 64; steps++) {
+      if (groups.has(id)) return groups.get(id);
+      if (id === 0) return local.cwd;
+      id = parsed.parents?.[id] ?? 0;
+    }
+    return local.cwd;
+  };
+  // A `cd` on one side of a pipe or in a background job moves only that shell.
   let subCwd: string | undefined;
   for (const cmd of parsed.cmds) {
     const first = path.basename(cmd.argv[0] ?? "");
-    const at = cmd.subshell ? subCwd ?? local.cwd : local.cwd;
+    const id = cmd.group ?? 0;
+    const forked = cmd.subshell && id === 0;
+    const at = forked ? subCwd ?? local.cwd : cwdOf(cmd);
     if (first === "cd" || first === "pushd" || first === "popd") {
-      if (cmd.subshell) {
-        subCwd = first === "cd" && cmd.argv.length === 2 ? resolveWord(cmd.argv[1], { ...local, cwd: at }) : undefined;
-      } else if (first === "cd") {
-        local.cwd = cmd.argv.length === 2 ? resolveWord(cmd.argv[1], local) : cmd.argv.length === 1 ? HOME : undefined;
-        subCwd = undefined;
-      } else {
-        local.cwd = undefined;
+      const next = first === "cd" && cmd.argv.length === 2 ? resolveWord(cmd.argv[1], { ...local, cwd: at })
+        : first === "pushd" && cmd.argv.length === 2 ? resolveWord(cmd.argv[1], { ...local, cwd: at })
+        : first === "cd" && cmd.argv.length === 1 ? HOME : undefined;
+      if (forked) subCwd = next;
+      else {
+        groups.set(id, next);
+        if (id === 0) local.cwd = next;
         subCwd = undefined;
       }
       continue;

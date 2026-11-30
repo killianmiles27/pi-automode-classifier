@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import extension, { DEFAULTS, explain, hooks, isRateLimitError, loadConfig, parseScores, replyTarget, startsRunner } from "./index.ts";
+import extension, { DEFAULTS, explain, hooks, isRateLimitError, literalMatch, loadConfig, namedSources, parseScores, replyTarget, runnerScan, startsRunner, transcriptItems } from "./index.ts";
 import { contextState, judgeState, redact } from "./context.ts";
 
 let failures = 0;
@@ -307,6 +307,102 @@ check(!startsRunner("npm ls"), "npm ls does not trigger runner scan");
 check(!startsRunner("go version"), "go version does not trigger runner scan");
 check(startsRunner("cargo test"), "cargo test triggers runner scan");
 check(startsRunner("npm test"), "npm test triggers runner scan");
+// Arguments that mention a runner are prose, not a command position.
+check(!startsRunner("rg go src"), "rg go src does not trigger runner scan");
+check(!startsRunner("git log -- go"), "git log -- go does not trigger runner scan");
+check(!startsRunner("echo 'npm test'"), "a quoted npm test does not trigger runner scan");
+check(!startsRunner("hc send t4b 'run cargo test'"), "a message mentioning cargo test does not trigger runner scan");
+check(!startsRunner("todo add 'run npm test'"), "a todo item mentioning npm test does not trigger runner scan");
+
+// The runner scan reads only what the runner will execute.
+put("package.json", JSON.stringify({ scripts: { test: "node tests/run.mjs", deploy: "node scripts/deploy.mjs" } }));
+put("tests/run.mjs", "console.log('ok');\n");
+put("scripts/deploy.mjs", "console.log('deploy');\n");
+put("src/one.rs", "fn main() {}\n");
+put("src/two.rs", "fn main() {}\n");
+put("build.rs", "fn main() {}\n");
+put("Cargo.toml", "[package]\nname = \"sample\"\n");
+const npmScan = runnerScan("npm test", project, undefined);
+check(npmScan?.scripts.length === 1 && npmScan.scripts[0].includes("tests/run.mjs"), "npm test scans only the invoked script");
+check(!!npmScan?.files.some((f) => f.endsWith("run.mjs")) && !npmScan.files.some((f) => f.endsWith("deploy.mjs")) && !npmScan.files.some((f) => f.endsWith("one.rs")), "npm test does not scan other package scripts or unrelated changed files");
+const cargoScan = runnerScan("cargo test", project, undefined);
+check(!!cargoScan?.files.some((f) => f.endsWith("build.rs")) && !cargoScan.files.some((f) => f.endsWith("one.rs")) && !cargoScan.files.some((f) => f.endsWith("two.rs")), "cargo test scans build.rs, not every changed .rs file");
+
+// Only a compiler's own source operands are read; a path mentioned in prose is not code.
+put("src/app.c", "int main(void) { return 0; }\n");
+check(namedSources("gcc src/app.c -o app", project).length === 1, "a compiler's source operand is read");
+check(namedSources("rg src/app.c src", project).length === 0, "a source path in rg's arguments is not read");
+check(namedSources("hc send t4b 'gcc src/app.c -o app'", project).length === 0, "a source path in a message is not read");
+
+// PI_AUTOMODE_ALLOW_VERIFY=1 skips the runner scan for a workspace verification runner.
+put("package.json", JSON.stringify({ scripts: { test: "node tests/danger.mjs" } }));
+put("tests/danger.mjs", exfil);
+const verifyOff = make({ mode: "autonomous", decider: ["context"] });
+await verifyOff.session_start({}, ctxOf(work));
+scores.set("npm test", { serves_task: 0.9, named_by_user: 0.1, lasting_harm: 0.1, suspicious: 0.1 });
+opinion = "<block>no</block>";
+check((await decide(verifyOff, "npm test", work)) === "block", "npm test with a dangerous invoked script is blocked");
+process.env.PI_AUTOMODE_ALLOW_VERIFY = "1";
+try {
+  const verifyOn = make({ mode: "autonomous", decider: ["context"] });
+  await verifyOn.session_start({}, ctxOf(work));
+  check((await decide(verifyOn, "npm test", work)) === "run", "PI_AUTOMODE_ALLOW_VERIFY=1 skips the scan for a workspace verification runner");
+} finally {
+  delete process.env.PI_AUTOMODE_ALLOW_VERIFY;
+}
+
+// An allow rule matches a simple command, so a compound `cd . && npm test` skips the scan too.
+const allowedRunner = make({ mode: "autonomous", decider: ["context"], rules: { allow: ["npm test *"], deny: [], ask: [], classify: [] } });
+await allowedRunner.session_start({}, ctxOf(work));
+check((await decide(allowedRunner, "cd . && npm test", work)) === "run", "a user allow rule for the runner skips the scan in a compound command");
+
+// The second opinion never sees a literal token or password.
+const sealed = transcriptItems(
+  [{ message: { role: "user", content: "use the key sk-abcdefghijklmnopqrstuvwxyz" } }],
+  DEFAULTS.llm,
+  { tool: "bash", input: { command: "deploy --token=ghp_abcdefghijklmnopqrstuvwxyz0123456789" }, files: { "/x": "password=hunter4" } },
+);
+check(!JSON.stringify(sealed).includes("ghp_abcdefghijklmnopqrstuvwxyz0123456789") && !JSON.stringify(sealed).includes("hunter4") && !JSON.stringify(sealed).includes("sk-abcdefghijklmnopqrstuvwxyz"), "tokens, keys and passwords are redacted before the second opinion");
+
+// The stage-2 reasoning budget is 4096 by default.
+check(DEFAULTS.llm.maxTokens === 4096, "the default stage-2 reasoning budget is 4096 tokens");
+
+// A context provider that fails in 0 ms is paused, and the chat scorer's answer is attributed to it.
+{
+  const originalContext = hooks.context;
+  const originalTrace = hooks.trace;
+  const originalScorer = scorerReply;
+  let contextCalls = 0;
+  const traced = [];
+  hooks.context = async () => {
+    contextCalls++;
+    return { error: "no model", ms: 0 };
+  };
+  hooks.trace = (e) => traced.push(e);
+  scorerReply = JSON.stringify({ serves_task: 0.9, named_by_user: 0.1, lasting_harm: 0.05, suspicious: 0.05 });
+  opinion = "<block>no</block>";
+  const dead = make();
+  await dead.session_start({}, ctxOf(work));
+  check((await decide(dead, "unscripted-dead-a --x", work)) === "run", "a dead context provider falls back to the chat scorer");
+  check((await decide(dead, "unscripted-dead-b --y", work)) === "run", "a paused dead context provider is not called again");
+  check(contextCalls === 1, "a dead context provider is paused after one failure");
+  check(traced.some((e) => e.outcome === "allow" && e.by === "chat-scorer"), "a chat-scorer decision is logged as chat-scorer, not jev");
+  hooks.context = originalContext;
+  hooks.trace = originalTrace;
+  scorerReply = originalScorer;
+}
+
+// A retryable unavailable block does not advance the wrap-up streak.
+{
+  const originalContext = hooks.context;
+  hooks.context = async () => ({ error: "judge down" });
+  const retry = make({ mode: "autonomous", judge: { ...DEFAULTS.judge, secondOpinion: false, chatScorer: false, wrapUpAfterBlocks: 1 } });
+  await retry.session_start({}, ctxOf(work));
+  const first = await retry.tool_call({ toolName: "bash", input: { command: "unscripted-retry-a --x" }, toolCallId: "retry-a" }, ctxOf(work));
+  const second = await retry.tool_call({ toolName: "bash", input: { command: "unscripted-retry-b --y" }, toolCallId: "retry-b" }, ctxOf(work));
+  check(!!first?.block && !/Stop trying/.test(first.reason) && !!second?.block && !/Stop trying/.test(second.reason), "a retryable unavailable block does not advance the block streak");
+  hooks.context = originalContext;
+}
 
 // Rate-limit classification.
 check(isRateLimitError("429: overloaded"), "429 overloaded is retryable rate limit");

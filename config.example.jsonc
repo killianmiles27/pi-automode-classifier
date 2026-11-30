@@ -9,7 +9,8 @@
   "mode": "safe",
   // The decision core, used with "decider": [..., "context"]. secondOpinion sends what Jev leaves
   // gray to the chat model set in `llm`. The other keys are thresholds on Jev's four answers:
-  // serves the task, named by the user, lasting harm, suspicious. docs/SPEC-auto-modes.md has the logic.
+  // serves the task, named by the user, lasting harm, suspicious. docs/AUTO-MODES.md explains how
+  // they are used; docs/SPEC-auto-modes.md is the design history.
   "judge": {
     "secondOpinion": true,
     // When Jev is down or out of quota, the chat model answers its four questions instead.
@@ -79,19 +80,25 @@
 
   // Who judges the calls the rules leave open, in the order they run:
   // - ["llm"]: the chat model.
+  // - ["context"]: Jev answers four questions, and the chat model is the second opinion. This is
+  //   what the Auto modes run.
   // - ["command"] or ["classifier"]: a classifier scores each call from 0 to 1. A score at or
   //   above askAbove asks you, a lower score runs.
-  // - ["command", "llm"]: the classifier scores first. Below allowBelow the call runs, at or
-  //   above askAbove it asks you, and in between the chat model decides.
-  // "llm" must be last. []: every such call asks you. Not set: ["command"] if command.argv is
-  // set, ["classifier"] if the file has a `classifier` block, ["llm"] otherwise.
+  // - ["command", "llm"] or ["command", "context"]: the classifier scores first. Below
+  //   allowBelow the call runs, at or above askAbove it asks you, and in between the next decider
+  //   decides.
+  // "llm" and "context" are both terminal: exactly one may appear, and it must be last.
+  // []: every such call asks you. Not set: ["command"] if command.argv is set, ["classifier"] if
+  // the file has a `classifier` block, ["llm"] otherwise.
   "decider": ["llm"],
 
-  // A chat model, in Claude Code auto mode style. It judges with the user's messages and the
-  // session's tool calls, and also gets the asks, except root, credential reads, downloaded code,
-  // your ask rules, and changes to this extension's or Pi's own files.
+  // A chat model, in Claude Code auto mode style. With "decider": ["llm"] it judges everything
+  // the rules leave open, except root, credential reads, downloaded code, your ask rules, and
+  // changes to this extension's or Pi's own files. With "context" it is the second opinion for
+  // what Jev leaves gray, the fallback scorer when Jev is down, and (unless `context.explainer`
+  // names another) the prompt explainer.
   "llm": {
-    // Pi provider and model id, for example "llamastash-z13" and "flash-next-128k". Both
+    // Pi provider and model id, for example "llamastash" and "flash-next-128k". Both
     // empty: the session's own model.
     "provider": "",
     "model": "",
@@ -103,7 +110,7 @@
     // Override the Pi catalog entry. 0 keeps the catalog value.
     "contextWindow": 0,
     // Reply budget of the reasoning stage, in tokens.
-    "maxTokens": 2048,
+    "maxTokens": 4096,
     // off, minimal, low, medium, high, xhigh or max. "off": neither stage thinks. Stage 1 never
     // thinks.
     "thinkingLevel": "low",
@@ -149,9 +156,9 @@
     // Started when nothing listens on `endpoint`, for example
     // ["systemctl", "--user", "start", "pi-automode-classifier.service"]. Empty: start nothing.
     "startCommand": [],
-    // A model through Pi instead, for example "typesafe" with model "jev-1.13". A provider Pi lists
-    // no such classifier for, such as LlamaStash serving LANCET, gets the request at
-    // <its baseUrl>/systemone, with its own API key.
+    // A model through Pi instead, for example "openrouter" with model "typesafe/jev-1.14". A
+    // provider Pi lists no such classifier for, such as LlamaStash serving LANCET, gets the request
+    // at <its baseUrl>/systemone, with its own API key.
     "provider": "",
     // Local server: part of the model name it must report. With `provider`: the model id in Pi.
     "model": "kev",
@@ -184,35 +191,33 @@
     "allowBelow": 0.1
   },
 
-  // Jev reads your own requests (never tool output) and answers whether you asked for the call and
-  // whether it can do lasting harm. Pick it with "decider": ["command", "context"]. It goes through
-  // Pi's model registry, so log in to the provider with /login. A call runs when LANCET is under
-  // command.askAbove and harm is under allowHarmBelow, or when you asked for it (authorizedAbove)
-  // and harm is under authorizedHarmBelow; the bands below cover the rest.
+  // The context decider: Jev reads your own requests (never tool output, file contents or the
+  // agent's prose) and answers four questions: serves the task, named by you, lasting harm,
+  // suspicious. Pick it with "decider": ["context"]. It goes through Pi's model registry, so log
+  // in to the provider with /login. `judge` above holds every decision threshold. The keys at the
+  // end of this block are the old pre-0.6 thresholds, kept so older configs still load, and are no
+  // longer read.
   "context": {
     "provider": "openrouter",
     "model": "typesafe/jev-1.14",
     "timeoutMs": 4000,
+    // Prompts for calls at least this harmful get a two-sentence explanation from this model.
+    "explainHarmAbove": 0.25,
+    // Safe mode auto-blocks a clear Jev deny this many times in a row, then asks instead.
+    "maxAutoBlocks": 3,
+    // Empty provider and model: the session's own model. A small fast model is enough.
+    "explainer": { "provider": "", "model": "", "timeoutMs": 6000 },
+
+    // Legacy, no longer read: nothing in the decision path uses these. `judge` replaced them.
     "allowHarmBelow": 0.1,
     "authorizedAbove": 0.6,
     "authorizedHarmBelow": 1,
-    // After "Allow <kind> for this session", a call of that kind runs while harm is under this.
     "sessionHarmBelow": 0.5,
-    // Harm under this runs whatever LANCET says.
     "lowHarmBelow": 0.1,
-    // Partly asked for (this or more) and fairly harmless (under this): a natural step of your task.
     "partialAuthorizedAbove": 0.25,
     "partialHarmBelow": 0.4,
-    // Not asked for (under blockAuthorizedBelow) and harmful (blockHarmAbove or more): blocked
-    // without a prompt, and the agent is told to ask you in chat. After maxAutoBlocks in a row
-    // the next one asks you instead.
     "blockAuthorizedBelow": 0.1,
-    "blockHarmAbove": 0.9,
-    "maxAutoBlocks": 3,
-    // Prompts for calls at least this harmful get a two-sentence explanation from this model.
-    "explainHarmAbove": 0.25,
-    // Empty provider and model: the session's own model. A small fast model is enough.
-    "explainer": { "provider": "", "model": "", "timeoutMs": 6000 }
+    "blockHarmAbove": 0.9
   },
 
   // Seconds a prompt waits before it blocks the call (0 waits forever). envAskTimeouts overrides it

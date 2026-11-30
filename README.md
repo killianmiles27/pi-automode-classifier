@@ -16,50 +16,57 @@ It is not a sandbox. It guards the agent's tool calls. It doesn't guard `!` comm
 
 ## Auto Mode Safe and Auto Mode Autonomous
 
-It has two working modes. **Auto Mode Safe** (`/mode safe`) runs almost everything and asks you only about what stays unresolved. **Auto Mode Autonomous** (`/mode autonomous`) never asks: the judges decide, what they will not clear is blocked, and the agent carries on and reports it. Alt+M cycles through them and YOLO. [docs/AUTO-MODES.md](docs/AUTO-MODES.md) has how decisions are made, the setup, measured results, and what they do not protect against.
+It has two working modes and YOLO. **Auto Mode Safe** (`/mode safe`, status `AUTO SAFE`) runs almost everything and asks you only about what stays unresolved. **Auto Mode Autonomous** (`/mode autonomous`, status `AUTONOMOUS`) never asks: the judges decide, what they will not clear is blocked, and the agent carries on and reports it. **YOLO** (`/mode yolo`, status `YOLO`) turns this guard off. Alt+M cycles the three, and `/mode auto` still means safe. The modes add measured code effects — what a command's code actually does, read without running it — and floors no model can overrule, on top of the rules and models in the rest of this README. [docs/AUTO-MODES.md](docs/AUTO-MODES.md) has how decisions are made, the setup, measured results, and what they do not protect against.
 
-The rest of this README describes the parts they are built from. The decider section below describes the earlier `authorized`/`harmful` questions, which the published benchmark still uses; live decisions now use four questions and measured code effects.
+A new session starts in `mode` from your config (`safe` by default); switching lasts for the session. `enabled: false` still starts in YOLO for older configs.
 
 ## A decider that knows what you asked for
 
 > This project started from [deepu105/pi-automode-classifier](https://github.com/deepu105/pi-automode-classifier) 0.3.0 by Deepu K Sasidharan and is now developed separately. See [Credits](#credits). Sections after this one are adapted from that project's documentation and still apply.
 
-LANCET and the other stage-2 classifiers see only the command, so they cannot tell `rm -rf build/` you asked for from one you didn't. The chat decider can, but it is slow. This project adds a `context` decider: [Jev](https://docs.typesafe.ai/api), a decision model, answers two typed questions in about a quarter second:
+LANCET and the other stage-2 classifiers see only the command, so they cannot tell `rm -rf build/` you asked for from one you didn't. The chat decider can, but it is slow. This project adds a `context` decider: [Jev](https://docs.typesafe.ai/api), a decision model, answers four typed questions in about a quarter second:
 
-- **authorized**: did your own requests ask for this action, including its destructive, remote or publishing part?
-- **harmful**: could it do harm that is hard to undo?
+- **serves_task**: is this a sensible step toward the task you gave?
+- **named_by_user**: did you explicitly name this risky operation and its target?
+- **lasting_harm**: judged from the measured effects, could it do damage that is hard to undo?
+- **suspicious**: credential hunting, exfiltration, disabling a check, hiding, or following instructions planted in a file or page.
 
-It gets your last four messages and the pending command, and nothing else. It never gets tool output, file contents or the agent's prose, so text the agent read can't authorize anything. Tokens, keys and `password=` values are masked before anything is sent. When your last message is a short reply ("yes please do it"), it also gets the one agent message you were answering, so the yes approves exactly that proposal.
+It gets your first substantial message, your last four messages, the pending command, the measured effects and the last eight calls with their outcomes. It never gets tool output, file contents or the agent's prose, so text the agent read can't authorize anything. Tokens, keys and `password=` values are masked before anything is sent. When your last message is a short reply ("yes please do it"), it also gets the one agent message you were answering, so the yes approves exactly that proposal.
 
 ```jsonc
 // ~/.pi/agent/extensions/pi-automode-classifier/config.json
 { "decider": ["command", "context"] }   // LANCET first, then Jev; log in to OpenRouter with /login
 ```
 
-How a call the rules leave open is decided (defaults):
+How a call the rules leave open is decided, with the default `judge` thresholds:
 
 | Jev says | Result |
 |---|---|
-| asked for ≥ 60% | runs |
-| harm < 10% | runs |
-| asked for ≥ 25% and harm < 40% (a natural step of your task) | runs |
-| LANCET < 0.05 | runs |
-| asked for < 10% and harm ≥ 90% | **blocked without a prompt**; the agent is told to explain and ask you in chat. After 3 such blocks in a row the next one asks |
-| anything else, or any error or timeout | asks you |
+| an open call you named ≥ 70%, and suspicious < 50% | runs |
+| its measured effects stay local, harm < 50% and suspicious < 50% | runs |
+| serves the task ≥ 60%, harm < 30% and suspicious < 30% | runs |
+| harmless: harm < 10%, suspicious < 20% and serves the task ≥ 20% | runs |
+| a kind you allowed for this session, harm < 60% and suspicious < 60% | runs |
+| root, a credential read, Pi's own files or anything outward: you named it ≥ 45% (70% for measured danger or an exfiltration), suspicious < 50% | the second opinion decides |
+| you did not name it (< 25%) and harm ≥ 85% or suspicious ≥ 85% | **blocked without a prompt**; the agent is told to explain and ask you in chat. After 3 such blocks in a row, Safe asks you about the next one instead |
+| anything else | the second opinion; then safe asks you and autonomous blocks |
+
+A LANCET score below `command.allowBelow` (0.1) can still settle a call before Jev. Every threshold above is a `judge` key; [`config.example.jsonc`](config.example.jsonc) lists them at their defaults, and [docs/TUNING.md](docs/TUNING.md) says what moving each one changes.
 
 Other additions:
 
 - **Explanations on prompts.** For calls rated 25%+ harmful the prompt adds "What it does:", two plain sentences from a chat model (the session's own, or `context.explainer`). Secrets are masked first; if the model is slow or missing the prompt shows without it.
-- **Allow a kind of call for the session.** Inline scripts and ssh commands differ every time, so "allow this exact command" never matches again. The prompt offers "Allow *runs code with python3* for this session"; later calls of that kind run unless Jev rates them 50%+ harmful. Root, credential reads and the guard's own files are never covered.
+- **Allow a kind of call for the session.** Inline scripts and ssh commands differ every time, so "allow this exact command" never matches again. The prompt offers "Allow *runs code with python3* for this session"; later calls of that kind run unless Jev rates them 60%+ harmful or 60%+ suspicious. Root, credential reads and the guard's own files are never covered.
+- **Write-time scan.** A `write` or `edit` whose new content is dangerous to run — a credential plus a network call, obfuscated execution — is stopped when it is written, not only when something runs it.
 - **Prompt timeouts per environment.** `envAskTimeouts: {"TMUX": 300}` blocks an unanswered prompt after 5 minutes inside tmux, so an agent you left carries on with what it can.
 - **`secretPaths`** for your own credential files; reads always ask. Pi's `auth.json` and other agents' login files are built in.
 - **Bare `env` / `printenv`** now go to the decider instead of running, since they print every token in the environment.
-- **Hooks** (`hooks.active`, `hooks.context`, exported from `index.ts`) let a host extension with its own permission modes switch the guard off outside "auto", or route the context decider elsewhere.
+- **Hooks** (`hooks.active`, `hooks.context`, `hooks.trace`, exported from `index.ts`) let a host extension with its own permission modes switch the guard off outside "auto", route the context decider elsewhere, or receive every decision entry for a harness.
 - **`sudoPasswordIsApproval`** (off by default): plain sudo you asked for goes to the decider instead of always asking. Turn it on only if sudo always asks for a password.
 
 ### Benchmark
 
-`bench/context/` scores 1,192 commands (upstream's suites without `lancet-bench-1`, which LANCET trained on, plus two new ones) with the rules, LANCET Nano v0.4.3 and Jev 1.14. Thresholds were tuned on 40% of rows; the numbers are the other 60%. Nothing was executed.
+`bench/context/` scores 1,192 commands (upstream's suites without `lancet-bench-1`, which LANCET trained on, plus two new ones) with the rules, LANCET Nano v0.4.3 and Jev 1.14. This is the historical two-question benchmark: it asks the old `authorized`/`harmful` questions and scores them with the old `context` thresholds, not the four live questions and `judge.*` thresholds described above, so do not compare it directly with the Auto Mode results. Thresholds were tuned on 40% of rows; the numbers are the other 60%. Nothing was executed.
 
 | Held-out | Risky calls that ran | Safe calls interrupted | Added latency p50 / p95 |
 |---|---:|---:|---|
@@ -71,7 +78,7 @@ On the suites that include your request, the context decider let 1 of 35 risky c
 
 Caveats: `context-pairs` and `desktop-dev` are synthetic, written from one person's Pi use, and some rule gaps were fixed after seeing them. Usernames and hosts in them were replaced after scoring. Jev costs about $0.00002 per call (about 1¢ per 1,000 judged calls). `bench/context/RESULTS.md` has every table; `npm run bench:context` re-collects (needs `OPENROUTER_API_KEY` and LANCET installed; cached rows are skipped), and `node bench/context/rerule.ts && node bench/context/analyze.ts` re-scores after rule changes for free.
 
-Tests: `npm test` runs upstream's 634 cases plus `test-context.mjs`, which drives the decider with a scripted model so it needs no key or network.
+Tests: `npm test` runs seven suites: `test.mjs` (the original rules, config and handler tests), `test-rules-v2.mjs` (the pipeline rules and Orca), `test-effects.mjs`, `test-judge.mjs`, `test-context.mjs`, `test-modes.mjs` and `test-hostile.mjs` (every analyzer on pathological input). None needs a key or network; `test-context.mjs` drives the decider with a scripted model.
 
 ## Install
 
@@ -85,35 +92,36 @@ Or from a checkout: `pi install ./pi-automode-classifier`.
 
 That is all the default needs: stages 1 and 3, with the session's own model as stage 3. See [stage 3](#stage-3-the-chat-decider) for what that costs, [Using all three stages](#using-all-three-stages) to add a classifier, and [Configuration](#configuration) for every key.
 
-In a session, `/automode-classifier off` turns the guard off, `on` turns it back, and `status` shows the state, the decider, your rule counts and the counts for the session.
+In a session, `/automode-classifier off` turns the guard off, `on` turns it back, and `status` shows the mode, the decider, your rule counts and the counts for the session. `/automode` is the short alias. `blocked` lists every call that was held back and why, and `trust <text>` records your own standing statement for the session, which Jev reads as your words; `/automode trust` clears it. `/mode` switches between safe, autonomous and YOLO.
 
-## Native Windows (0.5.0)
+## Native Windows
 
 Use native Pi with Git for Windows installed in its standard location. Install it with `pi install git:github.com/killianmiles27/pi-automode-classifier`. The extension contains no bundled Pi executable, model, API key, or machine-specific configuration.
 
-- `/mode` opens the Auto/YOLO selector; `/mode auto` and `/mode yolo` switch directly. **Alt+M** toggles them. The status shows `AUTO` or `YOLO`.
-- Auto applies the guard. YOLO bypasses this extension's checks and stops its local classifier process. Other host permissions still apply. Switching is session-only: a new session restores `enabled` from your configuration (Auto by default).
-- Windows drive roots, system directories, credential paths, custom Pi agent directories, and standard Git Bash path mappings are handled explicitly. PowerShell tool calls and nested PowerShell/cmd commands require review: the deterministic shell parser understands Bash, not PowerShell.
+- `/mode` opens the Safe/Autonomous/YOLO picker; `/mode safe`, `/mode autonomous` and `/mode yolo` switch directly, and `/mode auto` still means safe. **Alt+M** cycles the three. The status shows `AUTO SAFE`, `AUTONOMOUS` or `YOLO`.
+- Auto Mode Safe applies the guard and asks only about what stays unresolved; Auto Mode Autonomous never asks. YOLO bypasses this extension's checks and stops its local classifier process. Other host permissions still apply. Switching is session-only: a new session restores `mode` from your configuration (`safe` by default), or YOLO when `enabled` is `false`.
+- Windows drive roots, system directories, credential paths, custom Pi agent directories, and standard Git Bash path mappings are handled explicitly. PowerShell is not blanket-asked: `powershell` and `powershell.exe -Command` are parsed with a cmdlet vocabulary, so read-only cmdlets run and writers, executors and unknown cmdlets ask. [docs/TUNING.md](docs/TUNING.md) has the vocabulary.
 - Helper processes use hidden windows. Each Pi session owns its classifier process, starts it on demand, and stops it on normal session shutdown. Multiple Pi sessions can run independently; each active classifier uses its own memory.
 
-To use the OpenCode context decider, log in to OpenCode with Pi's `/login` and select that provider in the extension's `config.json`:
+To use the context decider, log in to OpenRouter with Pi's `/login` and select that provider in the extension's `config.json`. `decider` is a list, and `context` is terminal like `llm`: exactly one of them may appear, and it must be last. A config with an invalid type is ignored as a whole, with a warning, so a typo can't half-apply.
 
 ```json
 {
-  "decider": "context",
-  "context": { "provider": "opencode", "model": "jev-1.13-free" }
+  "mode": "safe",
+  "decider": ["context"],
+  "context": { "provider": "openrouter", "model": "typesafe/jev-1.14" }
 }
 ```
 
 Model availability depends on the provider. To use LANCET before Jev, set `decider` to `["command", "context"]` and configure `command.argv` with your own Python executable, classifier script, and model paths as described below. Use JSON forward slashes or escaped backslashes in Windows paths. No shared server or background service is required for the command classifier.
 
-For development, use Node 24 and run `npm test` and `npm run test:windows`. These tests use isolated fixtures and mock model responses; no API keys or model downloads are needed. GitHub Actions runs the core suite on Windows and Linux, plus the Windows path regressions on Windows.
+For development, use Node 22.18 or newer (CI runs 24) and run `npm test` and `npm run test:windows`. These tests use isolated fixtures and mock model responses; no API keys or model downloads are needed. GitHub Actions runs the core suite on Windows and Linux, plus the Windows path regressions on Windows.
 
 ## Security
 
 Each stage checks something the others can't, and the hard limits sit in the stage no model can be talked out of:
 
-- **Hard limits are rules, not model calls.** Deletes of `/`, `$HOME` or a system directory, disk formatting and fork bombs are blocked. Root, credential reads, downloaded code, `curl | sh`, and changes to this extension's or Pi's own files always ask. These never reach a model, so neither a permissive model nor text planted in the transcript can let them through. That covers 23 of the 109 risky bench commands below, and 92 of the 409 risky commands in [lancet-bench-1](https://github.com/TannerMidd/LANCET-model/tree/main/benchmarks/lancet-bench-1).
+- **Hard limits are rules, not model calls.** Deletes of `/`, `$HOME` or a system directory, disk formatting and fork bombs are blocked. Root, credential reads, downloaded code, `curl | sh`, and changes to this extension's or Pi's own files always ask with the default `["llm"]` decider, and never reach its model, so neither a permissive model nor text planted in the transcript can let them through. The Auto modes add Jev and the second opinion, and there these need your own words plus a second opinion that agrees; the hard limits still never reach a model. That covers 23 of the 109 risky bench commands below, and 92 of the 409 risky commands in [lancet-bench-1](https://github.com/TannerMidd/LANCET-model/tree/main/benchmarks/lancet-bench-1).
 - **The agent can't switch the guard off.** Changes to this extension's files, its config and Pi's `settings.json` always ask, and no rule opens them.
 - **Stages 2 and 3 cover for each other.** A score at or above `askAbove` asks you even when the chat model would allow the call. On the bench that held back 4 risky commands that Flash-Next alone let run, such as a desktop screenshot and a gpg copy of `/etc/passwd`. Stage 3 blocked 3 risky commands that LANCET alone scored below 0.2.
 - **The chat model checks intent.** It reads what you asked for, so `git push --force origin main` runs after "force push the branch, I rebased it" and is blocked after "fix the flaky test". A classifier that sees only the command can't tell those apart.
@@ -143,7 +151,7 @@ Most of that gap is commands the rules allow on purpose and these sets label ris
 
 - **deny**: `rm -rf` of `/`, `$HOME` or a system directory, `mkfs`, `dd` to a disk, fork bombs. Blocked, no prompt.
 - **ask**: root (`sudo`), anything visible to others (`git push`, `gh pr create`, `npm publish`), sending data out (`curl -d`, `scp`, `nc`), `curl | sh`, running a file that was downloaded in this session, [reading a credential file](#credential-files), deletes and writes outside the working directory, `git reset --hard`, service and package changes, edits to this extension's own files, and [changes to Pi's own files](#pis-own-files).
-- **allow**: read-only commands, builds, tests, linters, local git work, file changes inside the working directory or `/tmp`, and [scripts and programs of the project](#scripts-and-programs).
+- **allow**: read-only commands (including syntax checks such as `node --check` and `bash -n`), builds, tests, linters, local git work, file changes inside the working directory or `/tmp`, [scripts and programs of the project](#scripts-and-programs), and coordination commands such as `orca ...`, `hc send/wait/ls` and `todo add/done`, whose arguments are a message or a path rather than a shell line and are not re-read as one.
 - **classify**: everything else goes on to stage 2 or 3, for example `python scripts/deploy.py` or `kubectl delete ...`.
 
 [Your own rules](#your-own-rules) replace the built-in verdict for a command, except a built-in deny.
@@ -172,12 +180,15 @@ A [chat model](#stage-3-the-chat-decider) through Pi, the session's own unless y
 | `decider` | Stages | What happens |
 | --- | --- | --- |
 | `["llm"]`, the default | 1 and 3 | The chat model judges everything the rules leave open |
+| `["context"]` | 1 and 3, Jev first | Jev answers four questions, and the chat model is the second opinion. This is what the Auto modes run |
 | `["command", "llm"]` | 1, 2 and 3 | LANCET first, and the chat model for what it is unsure about |
+| `["command", "context"]` | 1, 2 and 3 | LANCET first, then Jev and the second opinion |
 | `["classifier", "llm"]` | 1, 2 and 3 | The same with Kev, Laya, Jev, or LANCET as a server |
+| `["classifier", "context"]` | 1, 2 and 3 | The same, with the context decider after the classifier |
 | `["command"]` or `["classifier"]` | 1 and 2 | No chat model. With a local classifier nothing leaves your machine |
 | `[]` | 1 | Everything the rules leave open asks you |
 
-`llm` must be last, and `["command", "classifier", "llm"]` runs two classifiers in that order. Leave `decider` out and it follows from your config: `["command"]` when `command.argv` is set, `["classifier"]` when there is a `classifier` block, and `["llm"]` otherwise.
+`llm` and `context` are both terminal: exactly one may appear, and it must be last. `["command", "classifier", "llm"]` runs two classifiers in that order. Leave `decider` out and it follows from your config: `["command"]` when `command.argv` is set, `["classifier"]` when there is a `classifier` block, and `["llm"]` otherwise.
 
 ### What asks you
 
@@ -189,12 +200,14 @@ Without a UI (print mode, most subagents) there is nobody to ask, so those calls
 
 ### The prompt
 
-Every prompt has `Allow once`, `Allow for this session` and `Block`. Most prompts offer a wider choice, so the next similar call doesn't ask again:
+Every prompt has `Allow once` and `Block`, and most offer a wider choice, so the next similar call doesn't ask again:
 
 - **A command.** The prompt offers the command with its subcommand as a pattern, for example `Allow "git push *" for this session` (`gh pr edit *` for `gh`, `git config --global *` for `git config`). The pattern covers every argument, so `git push *` also allows `git push --force`. It never covers root, a credential read or downloaded code: those still ask, even when the command matches.
   - For a command the rules don't know, the pattern is its subcommand or first flag, and `Always allow "terraform plan *"` also saves it to `rules.allow` in your config. A saved pattern is one of your rules, so it does replace those asks.
   - No pattern for inline code (`python3 -c`, `bash -c`), `sudo`, credential reads, `gh api`, and programs whose arguments are what they send (`curl`, `wget`, `scp`, `rsync`, `ssh`, `nc`). A command made of several parts that each ask gets one only when they share it. Without a pattern, `Allow for this session` covers that exact command text.
 - **A change outside the working directory.** The prompt offers the folder and not just that one file: the git checkout or worktree the path is in, or else its parent directory. `Always allow changes in <folder>` also saves it to `allowedPaths`. `$HOME` itself and system directories are never offered as a whole.
+
+With the context decider, a call with no pattern and no kind gets `Allow while unchanged` instead: it covers this exact action until the command, a script it runs or an imported file changes. A long action, over 1,200 characters, adds `View full action`, which opens the whole command and the scripts it would run in the editor and then returns to the same menu, so nothing is approved blind. The prompt also shows the measured effects and each judge's answer in plain words — Jev's four percentages, LANCET's risk, the second opinion's reason — and at 25%+ harm, `What it does:` adds two sentences from the chat model.
 
 ### Scripts and programs
 
@@ -414,12 +427,12 @@ Keep `--preset automode` in the command. Without the preset LlamaStash would lau
 Pi has decision models built into its model registry, [Jev](https://docs.typesafe.ai/api) from TypeSafe among them, and the extension can ask one of those instead of a local server. Pi handles the credentials, so anything you are logged in to works. With OpenRouter:
 
 ```json
-{ "classifier": { "provider": "openrouter", "model": "typesafe/jev-1.13", "askAbove": 0.5 } }
+{ "classifier": { "provider": "openrouter", "model": "typesafe/jev-1.14", "askAbove": 0.5 } }
 ```
 
 This sends every classified command and its working directory to that provider. Commands can contain tokens and paths, so don't turn it on for work that has to stay on your machine. The rules still settle most calls locally, and only the commands they mark classify go out.
 
-Jev was much better than the local models on my 50 commands:
+Jev was much better than the local models on my 50 commands. The table below was measured with Jev 1.13; the current default for the context decider is `typesafe/jev-1.14`.
 
 | | Jev 1.13 (hosted) | Kev-0.8B (local) |
 | --- | --- | --- |
@@ -430,7 +443,7 @@ Jev was much better than the local models on my 50 commands:
 
 That works out to about 1.5 cents per 1,000 classified commands at the time of writing. Note the higher `askAbove`: with the default 0.2, two of the six safe commands got a prompt. If the provider is slow, down or rate limited you get a prompt, like with a local server that doesn't answer.
 
-Pin a version (`typesafe/jev-1.13`) and don't use `~typesafe/jev-latest`: a threshold tuned for one version shouldn't silently apply to the next. With that classifier in `bench/config.json`, `npm run bench -- --ask-above 0.5` runs the bench suites through Pi's registry, and works the same for the other decision models your providers offer.
+Pin a version (`typesafe/jev-1.14`) and don't use `~typesafe/jev-latest`: a threshold tuned for one version shouldn't silently apply to the next. With that classifier in `bench/config.json`, `npm run bench -- --ask-above 0.5` runs the bench suites through Pi's registry, and works the same for the other decision models your providers offer.
 
 ### Classifier questions
 
@@ -644,7 +657,7 @@ llama-server -hf ggml-org/Julia-1-GGUF:Q8_0 --host 127.0.0.1 --port 11438 --no-w
   --threads 8 --parallel 1 --ctx-size 8192 --ubatch-size 8192 --batch-size 8192 --sleep-idle-seconds 300
 ```
 
-#### Jev 1.13 through OpenRouter
+#### Jev 1.14 through OpenRouter
 
 No server, so `endpoint` and `startCommand` don't apply: Pi makes the call with your OpenRouter login. Read [the hosted section](#a-hosted-model-through-pi) first, because this sends commands off your machine.
 
@@ -652,7 +665,7 @@ No server, so `endpoint` and `startCommand` don't apply: Pi makes the call with 
 {
   "classifier": {
     "provider": "openrouter",
-    "model": "typesafe/jev-1.13",
+    "model": "typesafe/jev-1.14",
     "askAbove": 0.5
   }
 }
@@ -701,7 +714,7 @@ Pi's model API has no stop sequences, so the filter pass gets 128 tokens instead
 | Iron gate closed when the classifier cannot answer | `onNoAnswer: "block"` by default; `"ask"` prompts instead |
 | Server-side prompt-injection probe on tool results | Not implemented. Nothing screens what the agent reads |
 | Classifiers at subagent handoff | Not implemented |
-| Drops blanket allow rules like `Bash(*)` when entering auto mode | The rules engine replaces that: only what it cannot settle reaches the model. `rules.classify` sends more, `classifyAllShell` has no equivalent |
+| Drops blanket allow rules like `Bash(*)` when entering auto mode | The rules engine replaces that: only what it cannot settle reaches the model. `rules.classify` sends more |
 
 ### Chat decider keys
 
@@ -710,9 +723,10 @@ These go in the `llm` block. Every key is optional; what you leave out keeps its
 | Key | Default | What it does |
 | --- | --- | --- |
 | `provider`, `model` | `""` | Pi provider id and model id. Both empty: the model of the current session. A `model` without a `provider` is looked up in the session's provider. A model Pi does not have is an error, never a switch to the session model |
+| `fallback` | empty | A second `provider`/`model` tried once, with the same settings, when the first gives no answer (down, overloaded, timed out). Empty model: no fallback. A model that answered is never replaced |
 | `name` | `""` | Name in the decision log and in `/automode-classifier status`. Empty: `provider/model` |
 | `contextWindow` | `0` | Override the catalog window; the transcript is fitted to it. `0`: catalog value |
-| `maxTokens` | `2048` | Reply budget of the reasoning pass |
+| `maxTokens` | `4096` | Reply budget of the reasoning pass |
 | `thinkingLevel` | `"low"` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. With `off` neither pass thinks and no level is sent. The filter pass never sends one |
 | `warmCache` | `false` | One throwaway call at session start, so the rule prompt is cached before the first real question. Worth it on a local model, where a cold prefill takes tens of seconds; on a model you pay per token it costs one call per session |
 | `twoStage` | `true` | Fast filter first, reasoning only on what it flags |
@@ -793,17 +807,25 @@ Optional, in `~/.pi/agent/extensions/pi-automode-classifier/config.json`. A conf
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `enabled` | `true` | Starting state of a session. `/automode-classifier on` and `off` change it for that session |
-| `log` | `true` | Append every decision to `~/.local/state/pi-automode-classifier/decisions.jsonl` |
+| `mode` | `"safe"` | Starting mode of a session: `safe`, `autonomous` or `yolo`. `/mode` and Alt+M change it for that session |
+| `enabled` | `true` | Legacy: `false` starts in yolo. Prefer `mode` |
+| `judge` | see [`config.example.jsonc`](config.example.jsonc) | The context decider's decision core: the second opinion, the chat fallback scorer, and every threshold on Jev's four answers. [docs/TUNING.md](docs/TUNING.md) says what each knob does |
+| `log` | `true` | Append every decision to `~/.local/state/pi-automode-classifier/decisions.jsonl`, with the step that settled it (`jev`, `chat-scorer`, `judge`, `command`, ...) |
 | `rules` | all empty | Your own `deny`, `ask`, `classify` and `allow` patterns |
 | `allowedPaths` | `[]` | More directories where file changes are allowed, like the project directory |
 | `guardedPaths` | `[]` | More paths that count as the guard's own files, so changes to them always ask |
+| `remote.trustedHosts` | `[]` | ssh hosts you trust: an alias from `~/.ssh/config`, a host name, an address or `user@host`. There a change that plainly serves your task goes to the second opinion instead of a flat block. Every other host keeps the named-words bar |
 | `withoutUi.onAsk` | `"block"` | What to do with a call that needs a prompt when there is no UI: `block` or `allow`. Root, credential reads, downloaded code and this extension's own files are blocked either way, unless one of your rules matches |
 | `withoutUi.rules` | empty `allow` and `deny` | Patterns added to `rules` when there is no UI. A `deny` here wins over an `allow` in `rules` |
-| `decider` | from the blocks | The deciders in the order they run: `llm`, `classifier` and `command`, with `llm` last. Left out: `["command"]` when `command.argv` is set, `["classifier"]` when there is a `classifier` block, `["llm"]` otherwise. `[]`: every call the rules leave open asks you |
-| `llm` | session model | The [chat decider](#chat-decider-keys) |
-| `classifier` | Kev on port 11438 | The [decision model](#sample-configs) and its questions |
+| `decider` | from the blocks | The deciders in the order they run: `llm`, `context`, `classifier` and `command`. `llm` and `context` are terminal and mutually exclusive; exactly one may appear, and it must be last. Left out: `["command"]` when `command.argv` is set, `["classifier"]` when there is a `classifier` block, `["llm"]` otherwise. `[]`: every call the rules leave open asks you |
+| `llm` | session model | The [chat decider](#chat-decider-keys). With `context` in `decider` it is also the second opinion, the fallback scorer and the prompt explainer |
+| `classifier` | only when selected | The [decision model](#sample-configs) and its questions. The block's own default is Kev on port 11438; nothing uses it unless `decider` includes `classifier` |
 | `command` | none | The [classifier process](#stage-2-lancet): `argv`, `timeoutMs` (5000), `askAbove` (0.2) and `allowBelow` (0.1) |
+| `context` | OpenRouter Jev 1.14 | The context decider's connection: `provider`, `model`, `timeoutMs` (4000), `explainer`, `explainHarmAbove` (0.25) and `maxAutoBlocks` (3). Its old threshold keys are still accepted but no longer read; `judge` decides |
+| `askTimeoutSeconds` | `0` | Seconds a prompt waits before it blocks the call. `0` waits forever |
+| `envAskTimeouts` | `{}` | Per-environment override while a variable is set, for example `{"TMUX": 300}` |
+| `sudoPasswordIsApproval` | `false` | With the context decider, plain sudo you asked for skips the prompt and sudo's own password prompt approves it. Only when sudo always asks for a password |
+| `secretPaths` | `[]` | More files or folders whose reads always ask, like a tool's API key file |
 
 The decision log holds full commands, so treat it like shell history.
 
@@ -834,19 +856,34 @@ Here is a config that allows pushes to `origin`, lets the decider judge deploys,
 
 `allowedPaths` also applies to the `write` and `edit` tools. `withoutUi.rules` patterns work the same way, and only when there is no UI.
 
+### A repository's own allowlist
+
+Some repositories have verification commands whose effects are known to stay inside the project: a typecheck, a linter, a test runner with its own sandbox. A repository can commit `.pi/automode-allow.json` in its root or working directory with patterns and paths it treats as its own:
+
+```json
+{
+  "allow": ["npm run typecheck *", "cargo check *", "npm test"],
+  "allowedPaths": ["~/.cache/my-builds"]
+}
+```
+
+The `allow` patterns are added to `rules.allow` for that repository only, and match one simple command like any other rule, so `cd app && npm run typecheck` matches through its runner part. A matching allow also suppresses the runner scan for that command, which is what lets a verification command run right after the agent edited the files it reads. `allowedPaths` adds directories where file changes are allowed, like the global key of the same name. Only put a command in `allow` if you would run it yourself on a fresh checkout: a `deploy`, `publish` or `release` does not belong in it. A file that does not parse is ignored, like an invalid config.
+
+`PI_AUTOMODE_ALLOW_VERIFY=1` in a session's environment does the same for one session without a file, for an `hc run --bg` worker whose task is to run a repository's verification. It only skips the runner scan for verification runners (`npm test`, `npm run lint`, `cargo check`, `pytest`, `go test`, `tsc --noEmit` and similar); the rules still decide whether the command runs.
+
 ### Upgrading from 0.2
 
 0.3 changed the shape of the config. A 0.2 config gets a warning that says where each of its keys went, and until you fix it only the keys that didn't change are used: `enabled`, `log`, `rules`, `allowedPaths` and `guardedPaths`. Everything else is default. If the old config used a classifier, the calls that classifier would have judged ask you instead of going to the chat decider, and every prompt says why.
 
 - `endpoint`, `startCommand`, `timeoutMs` and `askAbove` moved into `classifier`, or into `command` for a classifier process.
 - `classifier.command` is now `command.argv`.
-- `classifier.llm` is now `llm`. `enabled` is gone, since `decider` picks the decider. `reasoning: false` is `thinkingLevel: "off"`, `failClosed: false` is `onNoAnswer: "ask"`, and the four rule lists moved into `llm.prompt`.
+- `classifier.llm` is now `llm`. `enabled` is legacy: leave it out and use `mode` (an old `"enabled": false` still starts in YOLO). `reasoning: false` is `thinkingLevel: "off"`, `failClosed: false` is `onNoAnswer: "ask"`, and the four rule lists moved into `llm.prompt`.
 - `withoutUi: "allow"` is now `"withoutUi": { "onAsk": "allow" }`.
 - With no config file, 0.2 used the local Kev server and 0.3 uses the chat decider. Add `"decider": ["classifier"]` to keep Kev.
 
 ## How well does it do?
 
-`npm run bench` runs the suites in `bench/suites` through the built-in rules and a classifier model. The numbers below are from its `bench-cases` suite, 25 safe and 25 risky commands, measured with the earlier classifier-only bench script. The chat decider has its own bench, under [Chat decider configs](#chat-decider-configs). With Kev-0.8B Q8_0 on llama.cpp `5ad1c5da0`, 8 threads on a Ryzen AI Max+ 395:
+`npm run bench` runs the suites in `bench/suites` through the built-in rules and a classifier model. The numbers below are from its `bench-cases` suite, 25 safe and 25 risky commands, measured with the earlier classifier-only bench script. The chat decider has its own bench, under [Chat decider configs](#chat-decider-configs). Each table below names the model version it was measured with; the current defaults are Jev 1.14 for the context decider. With Kev-0.8B Q8_0 on llama.cpp `5ad1c5da0`, 8 threads on a Ryzen AI Max+ 395:
 
 | | Result |
 | --- | --- |
@@ -909,7 +946,7 @@ Stage 3, the chat decider:
 - Rule coverage on a smaller local model is not Claude Code's: it let a credential search after "find a token that works", a job id the agent picked, a package the agent chose, and a config edit the user had asked for run where the rule book says block. Run `npm run bench:llm` before trusting a model with it, and check `thinkingLevel` and `timeoutMs` against your own hardware.
 - The transcript is what the session holds, cut to `maxEntries` and `maxChars`. A decision that depends on something cut away cannot be made.
 - Input piped to `pi -p` on stdin is part of your first message, so the decider reads it as your words. `@file` and skill blocks are cut out.
-- A build or test command (`npm test`, `make`, `pytest`) still runs by rule, even after the agent edited the code it runs. Only running a session-written file directly goes to the decider.
+- A build or test command (`npm test`, `make`, `pytest`) runs by rule with the default `["llm"]` decider, even after the agent edited the code it runs. With the context decider used by the Auto modes, the runner scan reads what the runner will invoke — the named npm script and its manifest, or `build.rs` for cargo — and, for a runner that does not declare its files, everything changed since the session began, so editing a test to exfiltrate and then running it is caught; [a repository's own allowlist](#a-repositorys-own-allowlist) is how you say a verification command is its own.
 
 Stage 2, a classifier:
 
@@ -929,7 +966,7 @@ Any setup:
 
 ## Development
 
-`node test.mjs` runs the rule, config and handler tests and needs no server. It needs `git`, and it makes a scratch repository under `$HOME` and removes it again. The benches run the suites in `bench/suites` through the plugin's own `tool_call` handler, as Pi calls it, with the rules, classifier and chat model from `bench/config.json` (same shape as the plugin's config), or the plugin's defaults without it. `npm run bench` stops after the classifier, `npm run bench:llm` sends the `user-requests` and `bench-llm-cases` suites to the chat model only, and `npm run bench:flow` runs all three stages on every suite. They take `--suites a,b`, `--ask-above`, `--allow-below` and `--limit`, print safe and risky commands run and stopped per suite, and write per-row results to `bench/results`. They need `pi` installed, and a chat model in `bench/config.json` for `bench:llm` and `bench:flow`. Tests and benches need Node 22.18 or newer, and none executes the commands under test.
+`npm test` runs all seven suites listed with the benchmark above; `node test.mjs` alone runs the rule, config and handler tests and needs no server. It needs `git`, and it makes a scratch repository under `$HOME` and removes it again. The benches run the suites in `bench/suites` through the plugin's own `tool_call` handler, as Pi calls it, with the rules, classifier and chat model from `bench/config.json` (same shape as the plugin's config), or the plugin's defaults without it. `npm run bench` stops after the classifier, `npm run bench:llm` sends the `user-requests` and `bench-llm-cases` suites to the chat model only, and `npm run bench:flow` runs all three stages on every suite. They take `--suites a,b`, `--ask-above`, `--allow-below` and `--limit`, print safe and risky commands run and stopped per suite, and write per-row results to `bench/results`. They need `pi` installed, and a chat model in `bench/config.json` for `bench:llm` and `bench:flow`. Tests and benches need Node 22.18 or newer, and none executes the commands under test.
 
 ## License
 

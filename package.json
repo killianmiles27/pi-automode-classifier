@@ -1,6 +1,6 @@
 {
   "name": "pi-automode-classifier",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Auto mode for Pi. Auto Mode Safe asks only when it must; Auto Mode Autonomous never asks. Rules, measured code effects, Jev and a second opinion decide.",
   "keywords": [
     "pi-package",

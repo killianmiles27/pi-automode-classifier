@@ -5,8 +5,10 @@ tests; the changes below close the gaps where read-only inspection still asked, 
 thresholds loosen the model bands that were asking about routine work.
 
 The rule changes and the PowerShell reader are on `main`. The thresholds are opt-in: they were
-tuned with one model pair (LANCET Nano 0.4.3 and Jev 1.13), so measure them with your own models
-before you keep them.
+measured with one model pair (Jev 1.14 through OpenRouter, DeepSeek v4.1 Flash as the second
+opinion), so measure them with your own models before you keep them. The context decider's default
+connection is `context.provider` `openrouter` with `context.model` `typesafe/jev-1.14` and
+`context.timeoutMs` 4000.
 
 ## Rules: what changed
 
@@ -40,42 +42,86 @@ and every write to the guard's own files still ask or are blocked exactly as bef
 - asks: .NET calls outside a pure-type whitelist (`[math]`, `[string]`, `[convert]`,
   `[datetime]`…), destructive methods (`$file.Delete()`, `(Get-Item x).MoveTo(y)`), and any method
   on an expression `(…).Method()` — these bypass the cmdlet vocabulary entirely
+- native programs on a plain line (`git status`, `npm test`, `node --check x.js`) are read by the
+  Bash rules, and run when those allow; a line PowerShell would expand differently (`$`, `@`, `(`,
+  a backtick, a double quote inside single quotes) asks
+- `ssh <host> '<command>'` on a host in `remote.trustedHosts` follows the same trusted-server path
+  as the same line typed in Bash
 
 Parsing is conservative about literals: quoted text cannot run, so `Where-Object { $_.Name -match
 'remove-item' }` is still a read.
 
 ## Thresholds
 
-Add the keys you want to your config; everything else keeps its default. The two thresholds that
-decide the dangerous cases are deliberately left alone: `authorizedAbove` (0.6) still requires
-that you asked for a destructive call, and `blockHarmAbove` (0.9) still auto-blocks a clearly
-harmful, unasked one.
+`judge` holds every threshold the context decider uses. Jev answers four questions — serves the
+task, named by you, lasting harm, suspicious — and each band below reads those answers. Start from
+the defaults, move one key at a time, and replay a session with `log` on.
 
 ```json
 {
-  "context": {
-    "allowHarmBelow": 0.25,
-    "lowHarmBelow": 0.15,
-    "partialAuthorizedAbove": 0.2,
-    "partialHarmBelow": 0.5,
-    "sessionHarmBelow": 0.6
+  "judge": {
+    "stepServesAbove": 0.6,
+    "stepHarmBelow": 0.3,
+    "stepSuspiciousBelow": 0.3,
+    "harmlessHarmBelow": 0.1,
+    "harmlessSuspiciousBelow": 0.2,
+    "harmlessServesAbove": 0.2,
+    "namedAbove": 0.7,
+    "gatedNamedAbove": 0.45
   },
   "askTimeoutSeconds": 90
 }
 ```
 
-| Key | Was | Now | Why |
-|---|---|---|---|
-| `context.allowHarmBelow` | 0.1 | 0.25 | routine is LANCET < 0.2 and harm < 0.25; 0.1 made borderline routine calls ask |
-| `context.lowHarmBelow` | 0.1 | 0.15 | "harmless" now covers a harm rating that wobbles between 0.10 and 0.15 |
-| `context.partialAuthorizedAbove` | 0.25 | 0.2 | a natural next step of the task |
-| `context.partialHarmBelow` | 0.4 | 0.5 | reversible work inside the project |
-| `context.sessionHarmBelow` | 0.5 | 0.6 | a kind of call you already allowed this session |
-| `askTimeoutSeconds` | 0 | 90 | an unanswered prompt blocks and the agent carries on with the rest |
+| Key | Band | What moving it does |
+|---|---|---|
+| `judge.stepServesAbove`, `stepHarmBelow`, `stepSuspiciousBelow` | a sensible step of the task (0.6 / 0.3 / 0.3) | Lower the first or raise the other two to let more ordinary work run without a second opinion |
+| `judge.harmlessHarmBelow`, `harmlessSuspiciousBelow`, `harmlessServesAbove` | harmless whatever it is (0.1 / 0.2 / 0.2) | The last band before gray; raising the harm allowance lets more low-stakes calls run |
+| `judge.localHarmBelow`, `localSuspiciousBelow` | code measured as local (0.5 / 0.5) | How much Jev may doubt code the effects analysis already measured as local |
+| `judge.namedAbove` | you named measured danger or an exfiltration (0.7) | The bar for your words to clear measured danger and credential sends |
+| `judge.gatedNamedAbove` | you named a gated call or an outward step (0.45) | The lower bar for root, a credential read, Pi's own files or an outward step, where the second opinion must also agree |
+| `judge.denyHarmAbove`, `denySuspiciousAbove`, `denyNamedBelow` | clear stop (0.85 / 0.85 / 0.25) | What Jev must say, with you not naming it, to block without a second opinion |
+| `judge.suspiciousStopsAbove` | no second opinion can clear it (0.6) | Lower it to stop sooner; raise it to let the second opinion decide more suspicious-looking calls |
+| `judge.scopedServesAbove`, `scopedHarmBelow`, `scopedSuspiciousBelow` | a step of the task on a trusted host (0.6 / 0.5 / 0.3) | How readily an ssh change on `remote.trustedHosts` reaches the second opinion |
+| `judge.fallbackHarmBelow`, `fallbackSuspiciousBelow` | second opinion down (0.2 / 0.2) | What may still run unattended when no judge answers |
+| `judge.wrapUpAfterBlocks` | 5 | Consecutive blocks before the agent is told to stop trying and report |
+| `askTimeoutSeconds` | 0 | An unanswered prompt blocks after this many seconds; `envAskTimeouts` overrides it per environment |
 
 `command.allowBelow` stays at 0.1: that band is tuned for LANCET, and the rules now cover most of
 what used to fall into it. Turn `log` on to see where a decision came from; every entry lands in
 `~/.local/state/pi-automode-classifier/decisions.jsonl` with its outcome, decider and reason.
+
+The old `context.allowHarmBelow`, `authorizedAbove`, `authorizedHarmBelow`, `sessionHarmBelow`,
+`lowHarmBelow`, `partialAuthorizedAbove`, `partialHarmBelow`, `blockAuthorizedBelow` and
+`blockHarmAbove` are still accepted so older configs load, but nothing reads them; `judge`
+replaced them. Only `context.provider`, `model`, `timeoutMs`, `explainer`, `explainHarmAbove`
+and `maxAutoBlocks` still do something.
+
+## A repository's own allowlist
+
+Some repositories have verification commands whose effects are known to stay inside the project: a
+typecheck, a linter, a test runner with its own sandbox. A repository can commit
+`.pi/automode-allow.json` in its root or working directory with patterns and paths it treats as its
+own, and they apply only inside that checkout:
+
+```json
+{
+  "allow": ["npm run typecheck *", "cargo check *", "npm test", "npm run lint *"],
+  "allowedPaths": ["~/.cache/my-builds"]
+}
+```
+
+`allow` patterns are added to your `rules.allow` for that repository. They match one simple
+command, like any other rule, so `cd app && npm run typecheck` matches through its runner part. A
+matching allow also suppresses the runner scan for that command, so a verification command runs
+right after the agent edited the files it reads. `allowedPaths` adds directories where file
+changes are allowed, like the global key. Only put a command in `allow` if you would run it
+yourself on a fresh checkout; a `deploy`, `publish` or `release` does not belong in it.
+
+`PI_AUTOMODE_ALLOW_VERIFY=1` in a session's environment does the same for one session without a
+file, for an `hc run --bg` worker whose task is to run a repository's verification. It only skips
+the runner scan for verification runners (`npm test`, `cargo check`, `pytest`, `go test`); the
+rules still decide whether the command runs.
 
 ## Measured effect
 
