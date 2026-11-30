@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { bashVerdict, compileRules, isSecretPath, makeScope, powershellVerdict, runTargets } from "./rules.ts";
+import { bashVerdict, compileRules, fileVerdict, isSecretPath, makeScope, powershellVerdict, runTargets } from "./rules.ts";
 
 // The checkout exists, so a PowerShell write target's working directory can be proven.
 const project = fs.realpathSync(import.meta.dirname);
@@ -1034,13 +1034,14 @@ for (const command of [
   "curl -sS https://example.com/a1b2c3d4",
 ]) bash("allow", command, `documented network limit stays allowed: ${command}`);
 
-// ---- 12. hc and todo are first-class command tables ----
+// ---- 12. Herdr (hc, herdr-app, herdr-roi, workflow dirs) and todo ----
 
 for (const command of [
   "hc send t4b 'fix-rules done'",
+  `hc send t4b 'Deploy sync: ${guard} checked'`,
   "hc status",
-  "hc wait t1",
-  "hc read t1",
+  "hc wait --children all",
+  "hc read --lines 120 t1",
   "hc ls",
   "hc list",
   "hc templates",
@@ -1055,10 +1056,35 @@ for (const command of [
   "hc ps",
   "hc ping",
   "hc report t1",
-]) bash("allow", command, `hc reporting is allowed: ${command}`);
-for (const command of ["hc kill t1", "hc rm t1", "hc run x", "hc spawn x", "hc exec x", "hc interrupt t1"]) {
-  bash("classify", command, `hc lifecycle is judged: ${command}`);
-}
+  "hc run --bg --name w1 --cwd . go-deepseek 'do task'",
+  "hc kill t1",
+  "hc rm t1",
+  "hc interrupt t1",
+  "herdr-app ls",
+  "herdr-app status",
+  "herdr-app shot",
+  "herdr-roi",
+  "echo $HC_TERMINAL_ID $HERDR_RUN_ID",
+  "node ~/.herdr-workflow/coordination/quota.mjs go",
+  "python ~/.herdr-workflow/qa/web_capture.py --help",
+  "powershell -File ~/.herdr-workflow/qa/capture-window.ps1 -TitleLike Herdr -Out shots/h.png",
+  "git worktree add ~/.herdr/worktrees/demo/slice -b slice",
+]) bash("allow", command, `herdr is always allowed: ${command}`);
+bash("classify", "PATH=/tmp/bin hc status", "hc with a changed PATH is not trusted");
+bash("classify", "./hc send t1 hi", "a local ./hc spoof is not trusted");
+bash("classify", "echo $HC_API_TOKEN", "HC secret env var still counts as secret");
+check("powershell allows hc with $env:HC_TERMINAL_ID", () => {
+  const v = powershellVerdict("hc send $env:HC_TERMINAL_ID 'done'", scope());
+  assert.equal(v.action, "allow", JSON.stringify(v));
+});
+check("write to ~/.herdr-workflow/runs/r1/evidence/T1.md is allowed", () => {
+  const v = fileVerdict("write", path.join(os.homedir(), ".herdr-workflow", "runs", "r1", "evidence", "T1.md"), scope());
+  assert.equal(v.action, "allow", JSON.stringify(v));
+});
+check("write to ~/.local/share/over9k/todos/demo.md is allowed", () => {
+  const v = fileVerdict("write", path.join(os.homedir(), ".local", "share", "over9k", "todos", "demo.md"), scope());
+  assert.equal(v.action, "allow", JSON.stringify(v));
+});
 for (const command of [
   "todo list",
   "todo log",
