@@ -52,6 +52,13 @@ function isSecretPath(p) {
   return false;
 }
 
+// Stand-in for rules.ts's isPiFile: Pi's own files that can live inside the project. The
+// analyzer must not know this policy; the caller supplies the predicate through options.
+function isProtectedPath(p) {
+  const s = String(p).replace(/\\/g, "/");
+  return s.split("/").includes(".pi") || /(^|\/)(agents(?:\.override)?|claude)\.md$/i.test(s);
+}
+
 const opts = { cwd: root, root, allowed: [scratch], isSecretPath };
 
 function codeReport(code, lang = "js", extra = {}) {
@@ -951,7 +958,10 @@ check("report shape matches the interface", () => {
   assert.equal(typeof report.env.whole, "boolean");
   assert.ok(Array.isArray(report.env.names));
   assert.ok(Array.isArray(report.writes.outside));
+  assert.ok(Array.isArray(report.writes.protected));
   assert.equal(typeof report.deletes.dynamic, "boolean");
+  assert.ok(Array.isArray(report.deletes.outside));
+  assert.ok(Array.isArray(report.deletes.protected));
   assert.ok(Array.isArray(report.reads.outside));
   assert.ok(Array.isArray(report.exec.commands));
   assert.equal(typeof report.exec.dynamic, "boolean");
@@ -1016,6 +1026,7 @@ check("a write inside the project is not listed", () => {
   const report = codeReport(`import fs from "node:fs";
 fs.writeFileSync("scratch/a.txt", "x");`);
   assert.deepEqual(report.writes.outside, []);
+  assert.deepEqual(report.writes.protected, []);
   assert.equal(report.writes.dynamic, false);
   assert.equal(report.level, "local", describe(report));
 });
@@ -1024,8 +1035,115 @@ check("a delete inside the project is not listed", () => {
   const report = codeReport(`import fs from "node:fs";
 fs.rmSync("scratch/a.txt", { force: true });`);
   assert.deepEqual(report.deletes.outside, []);
+  assert.deepEqual(report.deletes.protected, []);
   assert.equal(report.deletes.dynamic, false);
   assert.equal(report.level, "local", describe(report));
+});
+
+// The measured-effects contract keeps a project-local destination only when the caller marks it
+// protected (Pi's own files, guarded paths). Ordinary local writes stay exactly as they were.
+check("a protected in-project write is carried when the caller marks it", () => {
+  const report = codeReport(`import fs from "node:fs";
+fs.writeFileSync(".pi/settings.json", "{}");
+fs.writeFileSync("scratch/a.txt", "x");`, "js", { isProtectedPath });
+  assert.equal(report.level, "local", describe(report));
+  assert.deepEqual(report.writes.outside, []);
+  assert.equal(report.writes.protected.length, 1, JSON.stringify(report.writes.protected));
+  assert.ok(report.writes.protected[0].endsWith("/.pi/settings.json"), JSON.stringify(report.writes.protected));
+  assert.equal(report.facts.some((f) => f.includes(".pi/settings.json")), false, report.facts.join(" | "));
+});
+
+check("without isProtectedPath, a Pi path stays out of the protected list", () => {
+  const report = codeReport(`import fs from "node:fs";
+fs.writeFileSync(".pi/settings.json", "{}");`);
+  assert.deepEqual(report.writes.protected, []);
+  assert.equal(report.level, "local", describe(report));
+});
+
+check("a protected in-project delete is carried when the caller marks it", () => {
+  const report = codeReport(`import fs from "node:fs";
+fs.rmSync("AGENTS.md", { force: true });`, "js", { isProtectedPath });
+  assert.equal(report.level, "local", describe(report));
+  assert.deepEqual(report.deletes.outside, []);
+  assert.equal(report.deletes.protected.length, 1, JSON.stringify(report.deletes.protected));
+  assert.ok(report.deletes.protected[0].endsWith("/AGENTS.md"), JSON.stringify(report.deletes.protected));
+});
+
+check("a protected in-project write is carried from shell code too", () => {
+  const report = codeReport(`printf '{}' > .pi/settings.json`, "bash", { isProtectedPath });
+  assert.equal(report.level, "local", describe(report));
+  assert.deepEqual(report.writes.outside, []);
+  assert.equal(report.writes.protected.length, 1, JSON.stringify(report.writes.protected));
+  assert.ok(report.writes.protected[0].endsWith("/.pi/settings.json"), JSON.stringify(report.writes.protected));
+});
+
+check("a protected in-project write inside inline code is carried", () => {
+  const report = codeReport(`node -e 'const fs=require("fs");fs.writeFileSync(".pi/settings.json","{}")'`, "bash", { isProtectedPath });
+  assert.equal(report.level, "local", describe(report));
+  assert.equal(report.writes.protected.length, 1, JSON.stringify(report.writes.protected));
+  assert.ok(report.writes.protected[0].endsWith("/.pi/settings.json"), JSON.stringify(report.writes.protected));
+});
+
+check("an ordinary local write stays out of the protected list", () => {
+  const report = codeReport(`import fs from "node:fs";
+fs.writeFileSync("scratch/a.txt", "x");`, "js", { isProtectedPath });
+  assert.deepEqual(report.writes.protected, []);
+  assert.equal(report.level, "local", describe(report));
+});
+
+check("a caller-marked guarded path inside the project is carried", () => {
+  const report = codeReport(`import fs from "node:fs";
+fs.writeFileSync("config/guard.ts", "x");`, "js", { isProtectedPath: (p) => p.endsWith("/config/guard.ts") });
+  assert.equal(report.level, "local", describe(report));
+  assert.equal(report.writes.protected.length, 1, JSON.stringify(report.writes.protected));
+  assert.ok(report.writes.protected[0].endsWith("/config/guard.ts"), JSON.stringify(report.writes.protected));
+});
+
+check("a throwing protected-path predicate cannot break the analyzer", () => {
+  const report = codeReport(`import fs from "node:fs";
+fs.writeFileSync(".pi/settings.json", "{}");`, "js", { isProtectedPath: () => { throw new Error("boom"); } });
+  assert.deepEqual(report.writes.protected, []);
+  assert.equal(report.complete, true);
+  assert.equal(report.level, "local", describe(report));
+});
+
+check("a protected destination outside the project stays in writes.outside only", () => {
+  const report = codeReport(`import fs from "node:fs";
+fs.writeFileSync("../outside/AGENTS.md", "x");`, "js", { isProtectedPath });
+  assert.ok(report.writes.outside.some((p) => p.endsWith("/outside/AGENTS.md")), JSON.stringify(report.writes));
+  assert.deepEqual(report.writes.protected, []);
+  assert.equal(report.level, "review", describe(report));
+});
+
+check("a dynamic write is not guessed as protected", () => {
+  const report = codeReport(`import fs from "node:fs";
+const name = process.argv[2];
+fs.writeFileSync(name, "{}");`, "js", { isProtectedPath });
+  assert.deepEqual(report.writes.protected, []);
+  assert.equal(report.writes.dynamic, true);
+  assert.equal(report.level, "review", describe(report));
+});
+
+check("mergeReports keeps protected destinations sorted and unique", () => {
+  const a = codeReport(`import fs from "node:fs";
+fs.writeFileSync(".pi/settings.json", "{}");`, "js", { isProtectedPath });
+  const b = codeReport(`import fs from "node:fs";
+fs.writeFileSync(".pi/prompts/review.md", "x");`, "js", { isProtectedPath });
+  const merged = mergeReports(a, a, b);
+  assert.deepEqual(merged.writes.protected, [...merged.writes.protected].sort());
+  assert.equal(new Set(merged.writes.protected).size, merged.writes.protected.length, JSON.stringify(merged.writes.protected));
+  assert.equal(merged.writes.protected.length, 2, JSON.stringify(merged.writes.protected));
+  assert.equal(merged.level, "local", describe(merged));
+});
+
+check("changedFileReport keeps a protected in-project write for a runner", () => {
+  const file = writeFile("protected/changed.mjs", `import fs from "node:fs";\nfs.writeFileSync(".pi/settings.json", "{}");\n`);
+  const dir = path.dirname(file);
+  const report = changedFileReport([file], { ...opts, cwd: dir, root: dir, isProtectedPath });
+  assert.equal(report.level, "local", describe(report));
+  assert.deepEqual(report.writes.outside, []);
+  assert.equal(report.writes.protected.length, 1, JSON.stringify(report.writes.protected));
+  assert.ok(report.writes.protected[0].endsWith("/.pi/settings.json"), JSON.stringify(report.writes.protected));
 });
 
 check("whole-environment dump with loopback network is review, not danger", () => {

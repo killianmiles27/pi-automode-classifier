@@ -56,6 +56,11 @@
   // Extra directories where file changes are allowed, like the working directory, for example
   // "~/.cache/my-builds".
   "allowedPaths": [],
+  // Absolute canonical checkout roots whose committed .pi/automode-allow.json you accept. The
+  // file is read only from that root, its rules apply only inside that checkout, and its
+  // allowedPaths must stay inside the checkout. A repository cannot opt itself in. For example
+  // ["/home/you/src/my-project"].
+  "trustedRepos": [],
   // More files or directories that count as this extension's own: changes to them always ask.
   "guardedPaths": [],
   // ssh hosts you trust: an alias from ~/.ssh/config, a host name, an address or user@host.
@@ -198,6 +203,8 @@
   // end of this block are the old pre-0.6 thresholds, kept so older configs still load, and are no
   // longer read.
   "context": {
+    // HTTP loopback origin for a local System One server. With a local alias in "model", omit "provider".
+    "endpoint": "",
     "provider": "openrouter",
     "model": "typesafe/jev-1.14",
     "timeoutMs": 4000,

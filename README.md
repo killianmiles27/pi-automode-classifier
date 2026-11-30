@@ -1,6 +1,6 @@
-# pi-automode-classifier
+# Pi Veto
 
-An auto mode plugin for the [Pi](https://pi.dev) coding agent, in the style of [Claude Code's auto mode](https://www.anthropic.com/engineering/claude-code-auto-mode). It decides for each tool call whether the call runs, asks you, or is blocked. It does that in up to three stages. Each stage settles the calls it is sure about and passes the rest on:
+Pi Veto reviews tool calls from the [Pi](https://pi.dev) coding agent. It lets routine calls run, asks you about calls that need approval, and blocks calls that cross a rule or policy limit. It uses up to three stages, inspired by [Claude Code's auto mode](https://www.anthropic.com/engineering/claude-code-auto-mode).
 
 | Stage | What judges the call | What it sees | Time per call |
 | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ A new session starts in `mode` from your config (`safe` by default); switching l
 
 ## A decider that knows what you asked for
 
-> This project started from [deepu105/pi-automode-classifier](https://github.com/deepu105/pi-automode-classifier) 0.3.0 by Deepu K Sasidharan and is now developed separately. See [Credits](#credits). Sections after this one are adapted from that project's documentation and still apply.
+> Pi Veto was previously named `pi-automode-classifier`. It began as a fork of [deepu105/pi-automode-classifier](https://github.com/deepu105/pi-automode-classifier) 0.3.0 by Deepu K Sasidharan. See [Credits](#credits).
 
 LANCET and the other stage-2 classifiers see only the command, so they cannot tell `rm -rf build/` you asked for from one you didn't. The chat decider can, but it is slow. This project adds a `context` decider: [Jev](https://docs.typesafe.ai/api), a decision model, answers four typed questions in about a quarter second:
 
@@ -55,7 +55,7 @@ A LANCET score below `command.allowBelow` (0.1) can still settle a call before J
 
 Other additions:
 
-- **Explanations on prompts.** For calls rated 25%+ harmful the prompt adds "What it does:", two plain sentences from a chat model (the session's own, or `context.explainer`). Secrets are masked first; if the model is slow or missing the prompt shows without it.
+- **Explanations on prompts.** For calls rated at least 25% harmful with a hosted context model, `In short:` adds two sentences from the chat explainer. `What it does:` lists the static effects. Secrets are masked before the model call.
 - **Allow a kind of call for the session.** Inline scripts and ssh commands differ every time, so "allow this exact command" never matches again. The prompt offers "Allow *runs code with python3* for this session"; later calls of that kind run unless Jev rates them 60%+ harmful or 60%+ suspicious. Root, credential reads and the guard's own files are never covered.
 - **Write-time scan.** A `write` or `edit` whose new content is dangerous to run — a credential plus a network call, obfuscated execution — is stopped when it is written, not only when something runs it.
 - **Prompt timeouts per environment.** `envAskTimeouts: {"TMUX": 300}` blocks an unanswered prompt after 5 minutes inside tmux, so an agent you left carries on with what it can.
@@ -78,25 +78,23 @@ On the suites that include your request, the context decider let 1 of 35 risky c
 
 Caveats: `context-pairs` and `desktop-dev` are synthetic, written from one person's Pi use, and some rule gaps were fixed after seeing them. Usernames and hosts in them were replaced after scoring. Jev costs about $0.00002 per call (about 1¢ per 1,000 judged calls). `bench/context/RESULTS.md` has every table; `npm run bench:context` re-collects (needs `OPENROUTER_API_KEY` and LANCET installed; cached rows are skipped), and `node bench/context/rerule.ts && node bench/context/analyze.ts` re-scores after rule changes for free.
 
-Tests: `npm test` runs seven suites: `test.mjs` (the original rules, config and handler tests), `test-rules-v2.mjs` (the pipeline rules and Orca), `test-effects.mjs`, `test-judge.mjs`, `test-context.mjs`, `test-modes.mjs` and `test-hostile.mjs` (every analyzer on pathological input). None needs a key or network; `test-context.mjs` drives the decider with a scripted model.
+`npm test` covers the rules, config, effects, decision policy, provider transport, modes, and pathological input. The transport tests use local fixtures and the context tests use scripted scores.
 
 ## Install
 
 ```bash
-pi install npm:pi-automode-classifier
-# or straight from GitHub
-pi install git:github.com/killianmiles27/pi-automode-classifier
+pi install git:github.com/killianmiles27/pi-veto
 ```
 
-Or from a checkout: `pi install ./pi-automode-classifier`.
+From a checkout, run `pi install .` in the repository folder. An existing installation can keep using its current extension path and configuration file. If you change install sources, remove the old source so Pi loads the extension once.
 
 That is all the default needs: stages 1 and 3, with the session's own model as stage 3. See [stage 3](#stage-3-the-chat-decider) for what that costs, [Using all three stages](#using-all-three-stages) to add a classifier, and [Configuration](#configuration) for every key.
 
-In a session, `/automode-classifier off` turns the guard off, `on` turns it back, and `status` shows the mode, the decider, your rule counts and the counts for the session. `/automode` is the short alias. `blocked` lists every call that was held back and why, and `trust <text>` records your own standing statement for the session, which Jev reads as your words; `/automode trust` clears it. `/mode` switches between safe, autonomous and YOLO.
+In a session, `/veto status` shows the mode, decision model, and rule and decision counts. `off` switches to YOLO and `on` restores a guarded mode. `blocked` lists the calls held back and why. `trust <text>` records a standing statement for the context model, and `trust` clears it. `/automode` and `/automode-classifier` are older aliases. `/mode` switches between Safe, Autonomous, and YOLO.
 
 ## Native Windows
 
-Use native Pi with Git for Windows installed in its standard location. Install it with `pi install git:github.com/killianmiles27/pi-automode-classifier`. The extension contains no bundled Pi executable, model, API key, or machine-specific configuration.
+Use native Pi with Git for Windows installed in its standard location. Install it with `pi install git:github.com/killianmiles27/pi-veto`. The extension contains no bundled Pi executable, model, API key, or machine-specific configuration.
 
 - `/mode` opens the Safe/Autonomous/YOLO picker; `/mode safe`, `/mode autonomous` and `/mode yolo` switch directly, and `/mode auto` still means safe. **Alt+M** cycles the three. The status shows `AUTO SAFE`, `AUTONOMOUS` or `YOLO`.
 - Auto Mode Safe applies the guard and asks only about what stays unresolved; Auto Mode Autonomous never asks. YOLO bypasses this extension's checks and stops its local classifier process. Other host permissions still apply. Switching is session-only: a new session restores `mode` from your configuration (`safe` by default), or YOLO when `enabled` is `false`.
@@ -113,9 +111,36 @@ To use the context decider, log in to OpenRouter with Pi's `/login` and select t
 }
 ```
 
-Model availability depends on the provider. To use LANCET before Jev, set `decider` to `["command", "context"]` and configure `command.argv` with your own Python executable, classifier script, and model paths as described below. Use JSON forward slashes or escaped backslashes in Windows paths. No shared server or background service is required for the command classifier.
+### OpenRouter context models
 
-For development, use Node 22.18 or newer (CI runs 24) and run `npm test` and `npm run test:windows`. These tests use isolated fixtures and mock model responses; no API keys or model downloads are needed. GitHub Actions runs the core suite on Windows and Linux, plus the Windows path regressions on Windows.
+Set `context.model` to a pinned classifier ID. Jev remains the default for the `context` stage. The built-in `judge` thresholds were tuned against Jev 1.14. See [Tuning](docs/TUNING.md) for what each threshold controls.
+
+| Model | `context.model` |
+| --- | --- |
+| TypeSafe Jev 1.14 | `typesafe/jev-1.14` |
+| Perplexity Decider Flash v1.3 | `perplexity/pplx-decider-flash-v1.3:free` |
+| Perplexity Decider v1.3 | `perplexity/pplx-decider-v1.3:free` |
+
+To use LANCET first, set `decider` to `["command", "context"]` and configure `command.argv` with your own Python executable, classifier script, and model paths as described below. Use JSON forward slashes or escaped backslashes in Windows paths. The command classifier runs as a local process.
+
+### Local context models
+
+Start a compatible llama.cpp server bound to loopback and give the model an alias with `--alias`. Pi Veto sends the four context questions to `/v1/systemone` and verifies that the response names that alias.
+
+```json
+{
+  "decider": ["context"],
+  "context": {
+    "endpoint": "http://127.0.0.1:11438",
+    "model": "flash-q8-0",
+    "timeoutMs": 12000
+  }
+}
+```
+
+Use `127.0.0.1` or `[::1]` with an explicit port. For a local context server, provide the endpoint and model alias. `context.endpoint` takes precedence over `hooks.context`: when an endpoint is set, the local server answers and a host hook is not consulted. Safe asks and Autonomous blocks when the local scores and rules leave a call unresolved. [Decision model benchmarks](docs/DECISION-MODELS.md) records the builds, sample sizes, and latency for each tested model.
+
+For development, use Node 22.18 or newer (CI runs 24) and run `npm test`, `npm run test:pack` and `npm run test:windows`. The packed-install smoke test checks that a fresh tarball registers `/veto` and the tool handler. These tests use isolated fixtures and mock model responses; no API keys or model downloads are needed. GitHub Actions runs the core suite and the pack smoke test on Windows and Linux, plus the Windows path regressions on Windows.
 
 ## Security
 
@@ -162,7 +187,7 @@ The working directory is the directory Pi runs in, plus the git checkout it belo
 
 ### Stage 2: classifier
 
-A classifier scores each call the rules leave open, from 0 to 1. A score at or above `askAbove` asks you. With stage 3 after it, a score below `allowBelow` runs, and a score in between goes to stage 3. Without stage 3, every score below `askAbove` runs. A classifier never blocks anything by itself.
+A classifier scores each call the rules leave open, from 0 to 1. A score at or above `askAbove` asks you. With stage 3 after it, a score below `allowBelow` runs, and a score in between goes to stage 3. The exception is `command` in a `[command, context]` chain: LANCET fast-allows below `allowBelow` and hands every other score, including a high one, to the context decider, so the chain is not cut short by the default 0.2. Set `command.askAbove` in the config to ask directly at your own threshold. Without stage 3, every score below `askAbove` runs. A classifier never blocks anything by itself.
 
 It sees only the command. So the rules' ask verdicts, and scripts the agent wrote in this session, skip it: they go to stage 3, or ask you when there is no stage 3.
 
@@ -803,7 +828,7 @@ The environment slots are what stop the internal-infrastructure false positives:
 
 ## Configuration
 
-Optional, in `~/.pi/agent/extensions/pi-automode-classifier/config.json`. A config with an error is ignored as a whole and you get a warning, so a typo can't half-apply. [`config.example.jsonc`](config.example.jsonc) lists every key at its default, with a comment for each. The config file itself is plain JSON, so drop the comments and keep only the keys you change.
+Optional, in `~/.pi/agent/extensions/pi-automode-classifier/config.json`. A config with an error is ignored as a whole and you get a warning, so a typo can't half-apply. A file that cannot be parsed at all falls back to the built-in rules with no model decider, so the calls the rules leave open ask you rather than going to a model you did not pick. [`config.example.jsonc`](config.example.jsonc) lists every key at its default, with a comment for each. The config file itself is plain JSON, so drop the comments and keep only the keys you change.
 
 | Key | Default | What it does |
 | --- | --- | --- |
@@ -858,16 +883,16 @@ Here is a config that allows pushes to `origin`, lets the decider judge deploys,
 
 ### A repository's own allowlist
 
-Some repositories have verification commands whose effects are known to stay inside the project: a typecheck, a linter, a test runner with its own sandbox. A repository can commit `.pi/automode-allow.json` in its root or working directory with patterns and paths it treats as its own:
+For a checkout you trust, add its absolute root path to `trustedRepos` in your Pi Veto config. Pi Veto can then load `.pi/automode-allow.json` from that checkout root. The entry applies only inside that checkout.
 
 ```json
 {
   "allow": ["npm run typecheck *", "cargo check *", "npm test"],
-  "allowedPaths": ["~/.cache/my-builds"]
+  "allowedPaths": [".cache/my-builds"]
 }
 ```
 
-The `allow` patterns are added to `rules.allow` for that repository only, and match one simple command like any other rule, so `cd app && npm run typecheck` matches through its runner part. A matching allow also suppresses the runner scan for that command, which is what lets a verification command run right after the agent edited the files it reads. `allowedPaths` adds directories where file changes are allowed, like the global key of the same name. Only put a command in `allow` if you would run it yourself on a fresh checkout: a `deploy`, `publish` or `release` does not belong in it. A file that does not parse is ignored, like an invalid config.
+The `allow` patterns match one simple command. A matching allow skips the runner scan for that command, so list only commands you would run on a fresh checkout. Repository `allowedPaths` are relative to the root and must resolve inside it. Use global `allowedPaths` for explicit grants outside the checkout.
 
 `PI_AUTOMODE_ALLOW_VERIFY=1` in a session's environment does the same for one session without a file, for an `hc run --bg` worker whose task is to run a repository's verification. It only skips the runner scan for verification runners (`npm test`, `npm run lint`, `cargo check`, `pytest`, `go test`, `tsc --noEmit` and similar); the rules still decide whether the command runs.
 

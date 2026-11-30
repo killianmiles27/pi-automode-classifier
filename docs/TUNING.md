@@ -99,24 +99,22 @@ and `maxAutoBlocks` still do something.
 
 ## A repository's own allowlist
 
-Some repositories have verification commands whose effects are known to stay inside the project: a
-typecheck, a linter, a test runner with its own sandbox. A repository can commit
-`.pi/automode-allow.json` in its root or working directory with patterns and paths it treats as its
-own, and they apply only inside that checkout:
+Add a trusted checkout's absolute root to `trustedRepos` in your Pi Veto config. Pi Veto then
+loads `.pi/automode-allow.json` from that root and applies its permissions inside that checkout.
 
 ```json
 {
   "allow": ["npm run typecheck *", "cargo check *", "npm test", "npm run lint *"],
-  "allowedPaths": ["~/.cache/my-builds"]
+  "allowedPaths": [".cache/my-builds"]
 }
 ```
 
 `allow` patterns are added to your `rules.allow` for that repository. They match one simple
 command, like any other rule, so `cd app && npm run typecheck` matches through its runner part. A
 matching allow also suppresses the runner scan for that command, so a verification command runs
-right after the agent edited the files it reads. `allowedPaths` adds directories where file
-changes are allowed, like the global key. Only put a command in `allow` if you would run it
-yourself on a fresh checkout; a `deploy`, `publish` or `release` does not belong in it.
+right after the agent edited the files it reads. Repository `allowedPaths` are relative to the
+checkout root and must resolve inside it. Only put a command in `allow` if you would run it yourself
+on a fresh checkout.
 
 `PI_AUTOMODE_ALLOW_VERIFY=1` in a session's environment does the same for one session without a
 file, for an `hc run --bg` worker whose task is to run a repository's verification. It only skips

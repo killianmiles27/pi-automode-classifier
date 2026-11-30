@@ -18,5 +18,6 @@ jobs:
         with:
           node-version: '24'
       - run: npm test
+      - run: npm run test:pack
       - if: runner.os == 'Windows'
         run: npm run test:windows

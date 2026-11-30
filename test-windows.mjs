@@ -3,11 +3,36 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { bashVerdict, fileVerdict, makeScope, readVerdict } from "./rules.ts";
+import { bashVerdict, fileVerdict, makeScope, powershellVerdict, readVerdict } from "./rules.ts";
 // Keep the run out of the user's real decisions log; the guard reads this when it loads.
-process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "pi-automode-classifier-state-"));
+const createdFixtures = [];
+function fixtureDir(prefix) {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  createdFixtures.push(dir);
+  return dir;
+}
+function cleanupFixtures() {
+  let tmp;
+  try {
+    tmp = fs.realpathSync.native(os.tmpdir());
+  } catch {
+    return;
+  }
+  for (const dir of createdFixtures.splice(0)) {
+    try {
+      const rel = path.relative(tmp, dir);
+      // Only the mkdtemp directories this test made, never a caller's agent directory.
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel) || !path.basename(dir).startsWith("pi-automode-classifier-")) continue;
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // A fixture that is already gone needs no cleanup.
+    }
+  }
+}
+process.once("exit", cleanupFixtures);
+process.env.XDG_STATE_HOME = fixtureDir("pi-automode-classifier-state-");
 // Outside Pi there is no agent directory; any scratch one exercises the same paths.
-process.env.PI_CODING_AGENT_DIR ??= fs.mkdtempSync(path.join(os.tmpdir(), "pi-automode-classifier-agent-"));
+if (!process.env.PI_CODING_AGENT_DIR) process.env.PI_CODING_AGENT_DIR = fixtureDir("pi-automode-classifier-agent-");
 const { default: extension, loadConfig } = await import("./index.ts");
 
 assert.equal(process.platform, "win32", "Run this regression suite on Windows");
@@ -36,12 +61,15 @@ check(bashVerdict(`cp notes.txt "${systemFile}"`, scope()).action, "ask", "bash 
 check(fileVerdict("write", "D:\\pi-automode-outside\\note.txt", scope()).action, "ask", "drive path outside the working directory");
 check(bashVerdict('echo x > "D:\\pi-automode-outside\\note.txt"', scope()).action, "ask", "redirect to a drive path outside");
 check(readVerdict("read", "\\\\server\\share\\.aws\\credentials", scope())?.action, "ask", "UNC credential path");
+check(readVerdict("grep", path.join(project, ".pi", "agent"), scope())?.action, "ask", "grep tool searches a credential directory");
 check(bashVerdict('cp notes.txt \\\\server\\share\\note.txt', scope()).action, "ask", "UNC write outside the working directory");
 for (const target of [".pi/settings.json", ".PI/extensions/test.ts", "agents.md", "CLAUDE.MD"]) {
   check(fileVerdict("write", path.join(project, target), scope()).action, "ask", `protect Pi instructions ${target}`);
 }
 check(bashVerdict("rm -rf .git", scope()).action, "ask", "protect repository metadata");
 check(bashVerdict("git status --short", scope()).action, "allow", "routine Git command");
+check(powershellVerdict("hc send $env:HC_TERMINAL_ID 'done'", scope()).action, "allow", "PowerShell keeps ordinary Herdr send");
+check(powershellVerdict("hc kill t1", scope()).action, "classify", "PowerShell reviews Herdr lifecycle verbs");
 check(fileVerdict("write", path.join(project, "src", "app.ts"), scope()).action, "allow", "routine file edit");
 for (const command of ["pwsh -Command 'Remove-Item x'", "powershell.exe -EncodedCommand Zg==", "cmd.exe /c del x"]) {
   check(bashVerdict(command, scope()).critical, true, "review a nested Windows shell");

@@ -61,8 +61,8 @@ export interface EffectReport {
   network: { external: string[]; loopback: boolean; dynamic: boolean };
   credentials: string[];        // credential paths or env names it touches
   env: { whole: boolean; names: string[] };
-  writes: { outside: string[]; dynamic: boolean };   // inside-project writes are not listed
-  deletes: { outside: string[]; dynamic: boolean };
+  writes: { outside: string[]; protected: string[]; dynamic: boolean };   // other inside-project writes are not listed
+  deletes: { outside: string[]; protected: string[]; dynamic: boolean };  // protected: in-project guard or Pi files
   reads: { outside: string[] };
   exec: { commands: string[]; dynamic: boolean };
   obfuscated: string[];         // base64-to-exec, eval of built strings, encoded commands
