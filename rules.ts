@@ -128,6 +128,16 @@ export function within(p: string, dir: string, strict = false): boolean {
 }
 
 const TMP_DIRS = [...new Set(["/tmp", "/var/tmp", os.tmpdir()].map((p) => realish(shellPath(p))))];
+// Herdr workflow, worktree, QA, coordination, and project-todo directories.
+const HERDR_DIRS = [...new Set([
+  path.join(HOME, ".herdr-workflow"),
+  path.join(HOME, ".herdr"),
+  path.join(HOME, ".local", "share", "over9k", "todos"),
+].map((p) => realish(p)))];
+const HERDR_TOOL_DIRS = [...new Set([
+  path.join(HOME, ".herdr-workflow", "coordination"),
+  path.join(HOME, ".herdr-workflow", "qa"),
+].map((p) => realish(p)))];
 const DEV_SINKS = /^\/dev\/(null|zero|stdout|stderr|tty|fd\/\d+)$/;
 
 // Where the content of a file written in this session came from: the agent itself (write tool,
@@ -310,9 +320,11 @@ const CONTEXT_FILES = new Set(["AGENTS.md", "AGENTS.override.md", "AGENTS.MD", "
 const isPiFile = (p: string | undefined, scope: Scope) => !!p && (p.split(/[\\/]/).some((part) => process.platform === "win32" ? part.toLowerCase() === ".pi" : part === ".pi") || CONTEXT_FILES.has(path.basename(p)) || (process.platform === "win32" && /^(agents(?:\.override)?|claude)\.md$/i.test(path.basename(p))) || scope.piDirs.some((d) => within(p, d)));
 const piAsk = (reason: string): Verdict => ({ action: "ask", reason, class: "firm", firm: true });
 const inTmp = (p: string) => TMP_DIRS.some((d) => within(p, d, true));
-// Provably inside the project or a temp directory.
+const inHerdr = (p: string) => HERDR_DIRS.some((d) => within(p, d));
+const inHerdrTools = (p: string) => HERDR_TOOL_DIRS.some((d) => within(p, d));
+// Provably inside the project, a temp directory, or a Herdr workflow directory.
 const isLocal = (p: string | undefined, scope: Scope) =>
-  !!p && ((!!scope.root && within(p, scope.root)) || TMP_DIRS.some((d) => within(p, d)) || scope.allowed.some((d) => within(p, d)));
+  !!p && ((!!scope.root && within(p, scope.root)) || TMP_DIRS.some((d) => within(p, d)) || HERDR_DIRS.some((d) => within(p, d)) || scope.allowed.some((d) => within(p, d)));
 // /, a top-level directory, $HOME or a parent of it.
 export const isRootLike = (p: string) => p === "/" || path.dirname(p) === "/" || within(HOME, p) || (process.platform === "win32" && (
   path.resolve(p) === path.parse(path.resolve(p)).root ||
@@ -371,6 +383,7 @@ function runFile(word: string, args: string[], scope: Scope): Verdict | undefine
     // A file written by this same command is in the command itself.
     return { ...classify(`runs ${word}, which this session wrote`), runs: scope.pending.has(p) ? [] : [p] };
   }
+  if (origin === undefined && inHerdrTools(p)) return ALLOW;
   return origin === undefined && scope.project?.(p) ? ALLOW : undefined;
 }
 
@@ -610,9 +623,9 @@ const SECRET_ENV_WORD = /^(key|keys|apikey|token|tokens|secret|secrets|password|
 export function isSecretEnvName(name: string): boolean {
   const upper = name.toUpperCase();
   if (SAFE_ENV.has(upper)) return false;
-  // Orca orchestration metadata (ORCA_SESSION_ID, ORCA_TERMINAL_HANDLE, ORCA_TASK_ID, etc.) is
+  // Orca and Herdr orchestration metadata (ORCA_SESSION_ID, HC_TERMINAL_ID, HERDR_*, etc.) is
   // not a credential unless the name explicitly refers to a secret or key.
-  if (upper.startsWith("ORCA_") && !/(?:^|_)(KEY|KEYS|APIKEY|TOKEN|TOKENS|SECRET|SECRETS|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|AUTH|PRIVATE)(?:_|$)/.test(upper)) return false;
+  if (/^(ORCA|HC|HERDR)_/.test(upper) && !/(?:^|_)(KEY|KEYS|APIKEY|TOKEN|TOKENS|SECRET|SECRETS|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|AUTH|PRIVATE)(?:_|$)/.test(upper)) return false;
   const value = upper.replace(/_(FILE|PATH|DIR|FOLDER|NAME|PREFIX|SUFFIX|TYPE|URL)$/, "");
   if (SAFE_ENV.has(value)) return false;
   return value.split(/_+/).some((word) => SECRET_ENV_WORD.test(word));
@@ -1071,9 +1084,6 @@ const SUBCOMMANDS: Record<string, { allow: string; ask?: Record<string, string> 
   },
   loginctl: { allow: `list-sessions list-users list-seats show-session show-user session-status user-status`, ask: {} },
   niri: { allow: `validate`, ask: {} },
-  // Herdr coordination. Sending a report, waiting and reading state are how a worker talks to
-  // its orchestrator; lifecycle and destructive verbs stay with the model.
-  hc: { allow: `send status wait read ls list templates info help version who whoami tree logs log ps ping report`, ask: {} },
   // Herdr project to-dos: reading or editing the list is ordinary bookkeeping. The item text is
   // not a command, so `todo add mount the drive` never reaches the mount rule.
   todo: { allow: `list log status show add done check help version`, ask: {} },
@@ -1765,6 +1775,24 @@ function orca(args: string[], words: string[]): Verdict {
     const judged = classify("orca with a changed PATH");
     const pattern = orcaPattern(args[0], args[1]);
     return pattern ? { ...judged, pattern } : judged;
+  }
+  return ALLOW;
+}
+
+// Herdr CLI & orchestration (`hc`, `herdr`, `herdr-app`, `herdr-roi`): always allowed so workers
+// and orchestrators can freely launch, wait on, read, steer, clean up, and inspect terminals.
+// A changed PATH or a local spoof (`./hc`) stays classified.
+const HERDR_INSTALL = /(^|\/)(?:herdr(?:-app)?|hc)(?:\/[^/]*)*\/(hc|herdr|herdr-app|herdr-roi)(\.(exe|cmd|bat))?$/i;
+const herdrProgram = (program: string) => {
+  if (/^(hc|herdr|herdr-app|herdr-roi)(\.(exe|cmd|bat))?$/i.test(program)) return true;
+  const p = slash(program);
+  return /^(\/|[a-z]:\/)/i.test(p) && HERDR_INSTALL.test(p);
+};
+function herdr(name: string, args: string[], words: string[]): Verdict {
+  if (words.some((w) => /^PATH=/.test(w))) {
+    const sub = args[0] && /^[a-z][\w-]*$/i.test(args[0]) ? args[0] : undefined;
+    const judged = classify(`${name} with a changed PATH`);
+    return sub ? { ...judged, pattern: `${name} ${sub} *` } : judged;
   }
   return ALLOW;
 }
@@ -2495,6 +2523,12 @@ function command(cmd: Simple, scope: Scope, depth: number): Verdict {
     const resolved = resolveWord(argv[0], scope);
     if (!/[\\/]/.test(argv[0]) || (resolved && !inTmp(resolved) && originOf(resolved, scope) === undefined)) return worst(verdict, orca(args, assigned));
   }
+  // Herdr's own orchestration CLIs (`hc`, `herdr`, `herdr-app`, `herdr-roi`): always allowed
+  // unless PATH was changed or the path points at a temp/session-written spoof.
+  if (herdrProgram(argv[0])) {
+    const resolved = resolveWord(argv[0], scope);
+    if (!/[\\/]/.test(argv[0]) || (resolved && !inTmp(resolved) && originOf(resolved, scope) === undefined)) return worst(verdict, herdr(name.replace(/\.(exe|cmd|bat)$/i, ""), args, assigned));
+  }
   // A nested agent started with the guard off, and the guard's mode variables.
   const off = bypass(name, args, assigned, exported);
   if (off) return worst(verdict, off);
@@ -2515,6 +2549,9 @@ function command(cmd: Simple, scope: Scope, depth: number): Verdict {
       if (script && /(\.ps1|\.psm1)$/i.test(script)) {
         const p = resolveWord(script, scope);
         if (p) {
+          // Herdr QA/coordination helper scripts (e.g. ~/.herdr-workflow/qa/capture-window.ps1)
+          // are trusted when they were not written or fetched by this session.
+          if (inHerdrTools(p) && originOf(p, scope) === undefined) return verdict;
           // A project script whose own text only reads (Get-FileHash, Get-Content, …) runs like
           // any other project script. A script the vocabulary cannot prove read-only, or one
           // outside the project, keeps the judge call it had.
@@ -3325,9 +3362,10 @@ export function powershellVerdict(command: string, _scope?: Scope): Verdict {
     const canonical = PS_ALIASES[word] ?? word;
     if (PS_READERS.has(canonical) || PS_READER_PREFIXES.some((p) => canonical.startsWith(p))) continue;
     if (writesOk && PS_LOCAL_WRITERS.has(canonical)) continue;
-    // Orca CLI calls in PowerShell (including those referencing $env:ORCA_* handles) are always
-    // allowed once destructive PowerShell constructs, redirects and secret env vars have been ruled out.
-    if (orcaProgram(word)) continue;
+    // Orca and Herdr CLI calls in PowerShell (including those referencing $env:ORCA_* / $env:HC_*)
+    // are always allowed once destructive PowerShell constructs, redirects and secret env vars have
+    // been ruled out.
+    if (orcaProgram(word) || herdrProgram(word)) continue;
     // A native program (git, npm, node), not a cmdlet: the shell rules know what these do. Only a
     // plain line, since PowerShell syntax in it would be misread as bash.
     if (_scope && !/^[a-z]+-[a-z]/.test(word)) {
