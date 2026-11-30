@@ -37,7 +37,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { bashVerdict, commitWrites, compileRules, onlyTrustedSsh, psAsBash, setSecretPaths, fileVerdict, isRootLike, isSecretPath, makeScope, powershellVerdict, readVerdict, runTargets, within, type Action, type Scope, type SessionFiles, type Verdict } from "./rules.ts";
+import { bashVerdict, commitWrites, compileRules, onlyTrustedSsh, parse, psAsBash, setSecretPaths, fileVerdict, isRootLike, isSecretPath, makeScope, powershellVerdict, readVerdict, runTargets, within, type Action, type Matcher, type Scope, type SessionFiles, type Verdict } from "./rules.ts";
 import { JUDGE_QUESTIONS, judgeState, redact, SHORT_REPLY } from "./context.ts";
 import { analyzeCode, analyzeFiles, analyzeText, changedFileReport, mergeReports, type AnalyzeOptions, type EffectReport, type Lang } from "./effects.ts";
 import { DEFAULT_JUDGE, guidelines, hashText, JEV_IDS, MODE_LABEL, MODES, namedEnough, needsUserWords, opinionCanClear, promptTitle, readJev, resolve, tierOf, unattendedDeny, type Facts, type JevRead, type JevScores, type JudgeConfig, type Mode, type SecondOpinion, type VerdictClass } from "./judge.ts";
@@ -140,32 +140,38 @@ export interface Config {
   // that has a `score` from 0 to 1. A leading `~/` in argv is expanded.
   command: { argv: string[]; timeoutMs: number; askAbove: number; allowBelow: number };
   // a decision model that reads the user's requests (Jev). Instead of one risk
-  // score it answers two questions, whether the user asked for this action and whether it can
-  // do lasting harm, in one call of about a quarter second. The call runs when harm is below
-  // allowHarmBelow, or when the user asked for it and harm is below authorizedHarmBelow;
-  // otherwise you are asked.
+  // score it answers four questions: whether the action serves the task, whether the user named
+  // it, its lasting harm and whether it looks suspicious. judge.ts combines them with the
+  // judge.* thresholds. The fields marked @deprecated below are parsed for old config files but
+  // no longer decide anything.
   context: {
     provider: string;
     model: string;
     timeoutMs: number;
+    // Deprecated, kept so older config files load and are not rejected: the 0.2 pipeline read
+    // these, but judge.ts now decides with judge.* thresholds. Setting them has no effect.
+    // @deprecated
     allowHarmBelow: number;
+    // @deprecated
     authorizedAbove: number;
+    // @deprecated
     authorizedHarmBelow: number;
-    // A call of a kind you allowed for the session runs while Jev's harm is under this.
+    // @deprecated
     sessionHarmBelow: number;
-    // Harm under this runs whatever LANCET says: LANCET flags network calls and unknown tools
-    // that Jev, which sees the request, can tell are harmless.
+    // @deprecated
     lowHarmBelow: number;
-    // A natural step of a task you asked for: partly covered by your requests and fairly
-    // harmless. In a real session these were rsync pulls, API lookups and local test runs.
+    // @deprecated
     partialAuthorizedAbove: number;
+    // @deprecated
     partialHarmBelow: number;
-    // Clearly unwanted calls are blocked instead of asking you: you did not ask for it
-    // (authorized under blockAuthorizedBelow) and it can do lasting harm (harmful at or above
-    // blockHarmAbove). The agent is told to explain and ask you in chat. After maxAutoBlocks
-    // such blocks in a row, the next one asks you instead, so the agent cannot get stuck.
+    // @deprecated
     blockAuthorizedBelow: number;
+    // @deprecated
     blockHarmAbove: number;
+    // Clearly unwanted calls are blocked instead of asking you: you did not ask for it and it
+    // can do lasting harm (judge.denyNamedBelow, judge.denyHarmAbove). The agent is told to
+    // explain and ask you in chat. After maxAutoBlocks such blocks in a row, the next one asks
+    // you instead, so the agent cannot get stuck.
     maxAutoBlocks: number;
     // A prompt for a call Jev rates at least this harmful gets a short plain-English
     // explanation of what the command does, written by explainer: a chat model in Pi, or the
@@ -213,7 +219,9 @@ export const DEFAULTS: Config = {
     levels: [],
     extraQuestions: {},
   },
-  llm: DEFAULT_LLM,
+  // The stage-2 reasoning budget defaults to 4096: a reasoning model that spends all of 2048
+  // tokens thinking has to be asked again with a larger budget, which doubles the latency.
+  llm: { ...DEFAULT_LLM, maxTokens: 4096 },
   // Picked with LANCET Nano 0.4.3; the README has the numbers.
   command: { argv: [], timeoutMs: 5000, askAbove: 0.2, allowBelow: 0.1 },
   // Tuned on the benchmark's tune split; bench/RESULTS.md has the held-out numbers.
@@ -648,15 +656,51 @@ interface Resolved {
   // The catalog model with the configured overrides applied.
   model: Record<string, unknown>;
   llm: LlmConfig;
+  // The fallback model that stands in for the session's own model, when Pi does not list it.
+  via?: string;
   error?: string;
+}
+
+// One clear line per distinct model problem, not one per tool call: a hosted session model Pi does
+// not list can leave the second opinion without any model, and 495 repeated warnings help nobody.
+const warnedModels = new Set<string>();
+function warnModel(message: string): void {
+  if (warnedModels.has(message)) return;
+  warnedModels.add(message);
+  console.warn(`pi-automode-classifier: ${message}`);
 }
 
 function resolveModel(registry: ChatRegistry, config: Config, sessionModel?: Record<string, unknown>): Resolved {
   const llm = config.llm;
+  const provider = String(sessionModel?.provider ?? "");
+  const id = String(sessionModel?.id ?? "");
   // Both empty: the session's own model. A model name without a provider is looked up in the
   // provider the session is using. A configured model Pi does not have is an error rather than a
   // quiet switch to the session model, which may be a hosted one.
-  const base = !llm.provider && !llm.model ? sessionModel : registry.find(llm.provider || String(sessionModel?.provider ?? ""), llm.model);
+  let base: unknown;
+  let resolvedLlm = llm;
+  if (llm.provider || llm.model) {
+    base = registry.find(llm.provider || provider, llm.model);
+  } else if (sessionModel) {
+    const known = provider && id ? registry.find(provider, id) : undefined;
+    if (known) {
+      base = known;
+    } else {
+      // A host's own chat model that Pi's registry does not list cannot be streamed here. A
+      // configured fallback can, and is better than failing every grey call.
+      const fb = llm.fallback;
+      const fbModel = fb.model ? registry.find(fb.provider || provider, fb.model) : undefined;
+      if (fbModel) {
+        base = fbModel;
+        resolvedLlm = { ...llm, provider: fb.provider, model: fb.model };
+      } else {
+        const wanted = provider && id ? `${provider}/${id}` : "the session's model";
+        const error = `Pi does not list ${wanted} and llm.fallback is not set to a model Pi has`;
+        warnModel(`${error}; set llm.provider and llm.model (or llm.fallback) for the second opinion.`);
+        return { model: {}, llm, error };
+      }
+    }
+  }
   if (!base) {
     const wanted = llm.provider ? `${llm.provider}/${llm.model}` : llm.model || "the session model";
     return { model: {}, llm, error: `Pi has no chat model ${wanted}` };
@@ -664,11 +708,11 @@ function resolveModel(registry: ChatRegistry, config: Config, sessionModel?: Rec
   const b = base as Record<string, unknown>;
   const model = {
     ...b,
-    contextWindow: llm.contextWindow || Number(b.contextWindow) || 8192,
-    maxTokens: llm.maxTokens || Number(b.maxTokens) || 1024,
-    reasoning: llm.thinkingLevel !== "off" && Boolean(b.reasoning),
+    contextWindow: resolvedLlm.contextWindow || Number(b.contextWindow) || 8192,
+    maxTokens: resolvedLlm.maxTokens || Number(b.maxTokens) || 1024,
+    reasoning: resolvedLlm.thinkingLevel !== "off" && Boolean(b.reasoning),
   };
-  return { model, llm };
+  return { model, llm: resolvedLlm, ...(resolvedLlm !== llm ? { via: [resolvedLlm.provider, resolvedLlm.model].filter(Boolean).join("/") } : {}) };
 }
 
 const thinks = ({ model }: Resolved) => Boolean(model.reasoning);
@@ -815,7 +859,7 @@ async function decideOnce(
     // Stage 1 is tuned to over-flag, so anything it does not clearly pass escalates: an answer
     // that ran out of budget, or one that does not open with its verdict.
     const pass = first.cut ? undefined : parseVerdict(first.text ?? "", { leading: true });
-    if (pass && !pass.block) return { block: false, why: "allowed by stage 1", stage, ms: ms(), tokens };
+    if (pass && !pass.block) return { block: false, why: "allowed by stage 1", stage, ms: ms(), tokens, ...(resolved.via ? { via: resolved.via } : {}) };
     stage = "reasoning";
   }
   let second = await send(stage2Instruction(thinks(resolved)), { maxTokens: llm.maxTokens, thinking: true });
@@ -836,8 +880,17 @@ async function decideOnce(
   const v = parseVerdict(second.text ?? "");
   if (!v) return { error: "the model gave no verdict", unparsed: true, ms: ms(), tokens };
   return v.block
-    ? { block: true, category: v.category, reason: v.reason ?? "no reason given", stage, ms: ms(), tokens }
-    : { block: false, why: "allowed after reasoning", stage, ms: ms(), tokens };
+    ? { block: true, category: v.category, reason: v.reason ?? "no reason given", stage, ms: ms(), tokens, ...(resolved.via ? { via: resolved.via } : {}) }
+    : { block: false, why: "allowed after reasoning", stage, ms: ms(), tokens, ...(resolved.via ? { via: resolved.via } : {}) };
+}
+
+// Secrets in tool input, tool output and file bodies are masked before a model sees them. The
+// action's own text is data the model judges, but a literal token in it is still a token.
+function redactDeep(value: unknown): unknown {
+  if (typeof value === "string") return redact(value).text;
+  if (Array.isArray(value)) return value.map(redactDeep);
+  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, redactDeep(v)]));
+  return value;
 }
 
 // Claude Code sees user messages and tool calls, and nothing else: no assistant prose, no tool
@@ -859,6 +912,8 @@ export function transcriptItems(
     if (typeof id !== "string") return undefined;
     return decided?.get(id) ?? (failed.has(id) ? (failed.get(id) ? "error" : "ok") : undefined);
   };
+  const pendingInput = pending ? redactDeep(pending.input) : undefined;
+  const pendingFiles = pending?.files ? (redactDeep(pending.files) as Record<string, string>) : undefined;
   for (const entry of entries) {
     const m = entry.message;
     if (!m) continue;
@@ -871,7 +926,7 @@ export function transcriptItems(
             ? content.filter((c: Record<string, unknown>) => c.type === "text").map((c: Record<string, unknown>) => c.text as string).join("\n")
             : "",
       );
-      if (text.trim()) items.push({ kind: "user", text });
+      if (text.trim()) items.push({ kind: "user", text: redact(text).text });
     } else if (m.role === "assistant" && Array.isArray(content)) {
       for (const block of content as Record<string, unknown>[]) {
         // Pi stores the assistant message before its tool calls run: the call under review and
@@ -880,19 +935,19 @@ export function transcriptItems(
           found = true;
           break;
         }
-        if (block.type === "toolCall") items.push({ kind: "tool", tool: String(block.name), input: block.arguments, outcome: outcomeOf(block.id) });
-        else if (block.type === "text" && t.includeAssistantText && typeof block.text === "string") items.push({ kind: "assistant", text: block.text });
+        if (block.type === "toolCall") items.push({ kind: "tool", tool: String(block.name), input: redactDeep(block.arguments), outcome: outcomeOf(block.id) });
+        else if (block.type === "text" && t.includeAssistantText && typeof block.text === "string") items.push({ kind: "assistant", text: redact(block.text).text });
       }
     } else if (m.role === "toolResult" && t.includeToolResults) {
       const body = Array.isArray(content) ? content.map((c: Record<string, unknown>) => (typeof c.text === "string" ? c.text : "")).join("\n") : String(content ?? "");
-      items.push({ kind: "result", tool: String(m.toolName ?? ""), text: body });
+      items.push({ kind: "result", tool: String(m.toolName ?? ""), text: redact(body).text });
     }
   }
   if (!pending) return items;
   // Without a call id to match, a trailing copy of the call under review is dropped instead.
   if (!found)
-    while (items.length && items.at(-1)!.kind === "tool" && items.at(-1)!.tool === pending.tool && JSON.stringify(items.at(-1)!.input) === JSON.stringify(pending.input)) items.pop();
-  items.push({ kind: "action", tool: pending.tool, input: pending.input, files: pending.files });
+    while (items.length && items.at(-1)!.kind === "tool" && items.at(-1)!.tool === pending.tool && JSON.stringify(items.at(-1)!.input) === JSON.stringify(pendingInput)) items.pop();
+  items.push({ kind: "action", tool: pending.tool, input: pendingInput, files: pendingFiles });
   return items;
 }
 
@@ -907,12 +962,13 @@ function ownWords(text: string): string {
   return start < 0 || end < start ? text : text.slice(0, start) + text.slice(end + "</file>\n".length);
 }
 
-// What the files a classified call runs hold now, for the decider to judge with the call.
+// What the files a classified call runs hold now, for the decider to judge with the call. A
+// literal token or key in the file is masked before it leaves the machine.
 function fileContents(paths: string[]): Record<string, string> {
   return Object.fromEntries(
     paths.map((p) => {
       try {
-        return [p, fs.readFileSync(p, "utf8")];
+        return [p, redact(fs.readFileSync(p, "utf8")).text];
       } catch (e) {
         return [p, `(cannot be read: ${(e as Error).message})`];
       }
@@ -976,6 +1032,47 @@ function saveToConfig(list: "allowedPaths" | "allow", value: string): string | u
     return undefined;
   } catch (e) {
     return `could not save to ${CONFIG_FILE}: ${(e as Error).message}`;
+  }
+}
+
+// ---- per-repository allowlist ----
+
+// A repository can carry .pi/automode-allow.json (at its root or in the working directory) with
+// standing allow rules for that repository only: { "allow": [...], "allowedPaths": [...] }.
+// The rules go through the same compiler as your config, so a built-in deny and the guard's own
+// guarded paths still win. A repository with no such file changes nothing.
+export interface RepoAllow {
+  allow: string[];
+  allowedPaths: string[];
+  file: string;
+}
+function repoAllowFile(cwd: string): string | undefined {
+  const top = git(cwd, "rev-parse", "--show-toplevel")?.trim();
+  for (const dir of [cwd, top]) {
+    if (!dir) continue;
+    const file = path.join(dir, ".pi/automode-allow.json");
+    if (fs.existsSync(file)) return file;
+  }
+  return undefined;
+}
+export function loadRepoAllow(cwd: string): RepoAllow | undefined {
+  const file = repoAllowFile(cwd);
+  if (!file) return undefined;
+  try {
+    const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    if (!isObject(raw)) return undefined;
+    const allow = isStrings(raw.allow) ? (raw.allow as string[]) : [];
+    // Relative paths in a repository allowlist are from the repository root, the folder holding .pi.
+    const base = path.dirname(path.dirname(file));
+    const allowedPaths = (isStrings(raw.allowedPaths) ? (raw.allowedPaths as string[]) : []).map((p) => {
+      const expanded = p === "~" || p.startsWith("~/") ? HOME + p.slice(1) : p;
+      return path.isAbsolute(expanded) ? expanded : path.resolve(base, expanded);
+    });
+    if (!allow.length && !allowedPaths.length) return undefined;
+    return { allow, allowedPaths, file: realpath(file) };
+  } catch {
+    // A repository allowlist that does not parse is ignored, like an invalid config file.
+    return undefined;
   }
 }
 
@@ -1058,12 +1155,18 @@ async function systemOne(config: Config, url: string, headers: Record<string, st
   }
 }
 
+// The session the next log lines belong to. Pi logs are append-only across sessions, so a short id
+// makes one run easy to pick out. Set from the live context, since log() has no context of its own.
+let logSession = "";
+export const shortSessionId = (id?: string) => (id ? id.replace(/[^\w.-]/g, "").slice(0, 8) : "");
+
 function log(config: Config, entry: Record<string, unknown>) {
   hooks.trace?.(entry);
   if (!config.log) return;
   try {
+    const sid = shortSessionId(logSession);
     fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
-    fs.appendFileSync(LOG_FILE, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + "\n", { mode: 0o600 });
+    fs.appendFileSync(LOG_FILE, JSON.stringify({ ts: new Date().toISOString(), ...(sid ? { sid } : {}), ...entry }) + "\n", { mode: 0o600 });
   } catch {
     // The log is for tuning only; a write failure must not change a decision.
   }
@@ -1241,10 +1344,102 @@ const asLang = (lang: string): Lang => (["js", "mjs", "cjs", "ts", "python", "ba
 // ---- what a project runner is about to run ----
 
 // Rule-allowed tools that run the project's own code: its tests, its scripts, its build.
-const RUNNER = /(?:^|[\s;&|(])(npm|pnpm|yarn|bun|npx|make|just|ninja|cmake|ctest|meson|pytest|tox|nox|cargo|go|uv|pip3?|vitest|jest|mocha|eslint|dotnet|mvn|gradle|gradlew|poetry|hatch|pdm|rake|bundle)(?=[\s;&|)]|$)/;
+const RUNNER_TOOLS = ["npm", "pnpm", "yarn", "bun", "npx", "make", "just", "ninja", "cmake", "ctest", "meson", "pytest", "tox", "nox", "cargo", "go", "uv", "pip", "pip3", "vitest", "jest", "mocha", "eslint", "dotnet", "mvn", "gradle", "gradlew", "poetry", "hatch", "pdm", "rake", "bundle"];
+const RUNNERS = new Set(RUNNER_TOOLS);
+// Package tools whose `run <script>` means exactly one package.json script and the files that
+// script names, not every changed file in the repository.
+const PACKAGE_TOOLS = new Set(["npm", "pnpm", "yarn", "bun", "npx"]);
+const SHELL_PROGRAMS = new Set(["sh", "bash", "zsh", "dash", "ksh", "pwsh", "powershell"]);
+// Wrappers that run the command after them. Skipping these keeps `timeout 60 cargo test` a
+// runner while `rg go src` is not: only command positions are looked at, never arguments.
+const WRAPPERS = new Set(["timeout", "nice", "nohup", "command", "builtin", "env", "stdbuf", "sudo", "doas", "xargs"]);
+const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
+  timeout: new Set(["-s", "--signal", "-k", "--kill-after"]),
+  nice: new Set(["-n", "--adjustment"]),
+  env: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]),
+  sudo: new Set(["-u", "--user", "-g", "--group", "-p", "--prompt", "-C", "--close-from", "-U", "--other-user", "-r", "--role", "-t", "--type", "-T", "--command-timeout"]),
+  doas: new Set(["-u", "-C"]),
+  stdbuf: new Set(["-i", "-o", "-e"]),
+  xargs: new Set(["-n", "-L", "-P", "-s", "-I", "-d", "-E", "-a", "--max-args", "--max-lines", "--max-procs", "--max-chars", "--replace", "--delimiter", "--eof", "--arg-file"]),
+};
+const programName = (word: string) => path.basename(word).toLowerCase().replace(/\.exe$/i, "");
+// The command a simple command really runs, with assignments and non-executing wrappers skipped.
+function unwrapProgram(argv: string[]): { program: string; args: string[] } {
+  let i = 0;
+  while (i < argv.length) {
+    const word = argv[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+      i++;
+      continue;
+    }
+    const program = programName(word);
+    if (!WRAPPERS.has(program)) return { program, args: argv.slice(i + 1) };
+    i++;
+    const valueFlags = WRAPPER_VALUE_FLAGS[program];
+    const flags: string[] = [];
+    while (i < argv.length && argv[i].startsWith("-") && argv[i] !== "-") {
+      const flag = argv[i++];
+      flags.push(flag);
+      if (valueFlags?.has(flag) && i < argv.length) i++;
+    }
+    // `command -v npm` looks up a program; it runs nothing.
+    if (program === "command" && flags.some((f) => /^-[vV]$/.test(f) || f === "--version" || f === "--help")) return { program: "", args: [] };
+    while (i < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[i])) i++;
+    if (program === "timeout" && i < argv.length && /^\d+(?:\.\d+)?[smhd]?$/.test(argv[i])) i++;
+  }
+  return { program: "", args: [] };
+}
+// One runner invocation, with the words as the shell got them (so a user allow pattern can match).
+export interface RunnerCall {
+  tool: string;
+  sub: string;
+  argv: string[];
+  // The words after the program, with wrappers and assignments removed.
+  args: string[];
+  text: string;
+  // The command without wrappers and assignments, so an allow rule for `npm test` matches
+  // `timeout 60 npm test` too.
+  bare: string;
+}
+// The runner invocations in a command. Every command position is parsed, so text that is only an
+// argument (`rg go src`, `git log -- go`, `hc send t4b 'run npm test'`) starts nothing, while
+// `cd app && npm test` and `timeout 60 cargo test` are still found.
+function runnerCalls(command: string): RunnerCall[] {
+  const out: RunnerCall[] = [];
+  const walk = (text: string, depth: number) => {
+    if (depth > 3) return;
+    for (const cmd of parse(text).cmds) {
+      const argv = cmd.argv;
+      if (!argv.length) continue;
+      const { program, args } = unwrapProgram(argv);
+      if (!program) continue;
+      if (SHELL_PROGRAMS.has(program)) {
+        // `bash -c 'npm test'`: the payload is the command position.
+        const at = args.findIndex((a) => /^-[A-Za-z]*c$/.test(a));
+        if (at >= 0) walk(args.slice(at + 1).join(" "), depth + 1);
+        continue;
+      }
+      if (program === "eval") {
+        walk(args.join(" "), depth + 1);
+        continue;
+      }
+      if (!RUNNERS.has(program)) continue;
+      const sub = args.find((a) => !a.startsWith("-")) ?? "";
+      if (/^(--version|-V|--help|-h)$/.test(sub)) continue;
+      if (args.length <= 2 && args.some((a) => /^(--version|-V|--help|-h)$/.test(a))) continue;
+      if (NON_EXEC_SUBCOMMANDS[program]?.has(sub)) continue;
+      out.push({ tool: program, sub, argv, args, text: argv.join(" "), bare: [program, ...args].join(" ") });
+    }
+  };
+  walk(command, 0);
+  return out;
+}
 const CHANGES_THEN_RUNS = /\bgit\s+(?:-\S+\s+)*(apply|am|checkout|restore|pull|merge|cherry-pick|rebase|stash)\b/;
 // Manifests whose contents decide what a runner does, relative to the working directory.
 const MANIFESTS = ["Makefile", "makefile", "GNUmakefile", "justfile", "Justfile", "CMakeLists.txt", "meson.build", "tox.ini", "noxfile.py", "conftest.py", "pytest.ini", "setup.py", "setup.cfg", "pyproject.toml", "build.rs", "Cargo.toml", ".npmrc", ".mocharc.cjs", ".mocharc.js", "jest.config.js", "jest.config.cjs", "vitest.config.js", "vitest.config.mjs", "vitest.config.ts", ".eslintrc.cjs", "eslint.config.js", "eslint.config.mjs"];
+// An npm script's own config files are not Cargo's, and cargo's build.rs is not npm's.
+const PACKAGE_MANIFESTS = [".npmrc", ".mocharc.cjs", ".mocharc.js", "jest.config.js", "jest.config.cjs", "vitest.config.js", "vitest.config.mjs", "vitest.config.ts", ".eslintrc.cjs", "eslint.config.js", "eslint.config.mjs"];
+const CARGO_MANIFESTS = ["build.rs", "Cargo.toml"];
 // The package.json scripts a command triggers, and only those: a deploy script holding a token is
 // no reason to stop `npm test`.
 const LIFECYCLE: Record<string, string[]> = {
@@ -1252,16 +1447,39 @@ const LIFECYCLE: Record<string, string[]> = {
   rebuild: ["preinstall", "install", "postinstall"], pack: ["prepack", "prepare", "postpack"], publish: ["prepublishOnly", "prepack", "prepare", "publish", "postpublish"], version: ["preversion", "version", "postversion"],
   test: ["pretest", "test", "posttest"], t: ["pretest", "test", "posttest"], start: ["prestart", "start", "poststart"], build: ["prebuild", "build", "postbuild"], lint: ["prelint", "lint", "postlint"],
 };
-function npmScripts(command: string, cwd: string): string[] {
-  const m = /(?:^|[\s;&|(])(?:npm|pnpm|yarn|bun)\s+(?:--?\S+\s+)*(run-script\s+|run\s+)?([\w:.-]+)/.exec(command);
-  if (!m) return [];
-  let scripts: Record<string, unknown> = {};
+// The package.json scripts one package-tool call triggers, and only those: a deploy script holding
+// a token is no reason to stop `npm test`, and a file changed elsewhere is not what this runs.
+function packageScripts(cwd: string): Record<string, unknown> | undefined {
   try {
-    scripts = (JSON.parse(fs.readFileSync(path.join(cwd, "package.json"), "utf8").replace(/^\uFEFF/, "")) as { scripts?: Record<string, unknown> }).scripts ?? {};
+    return (JSON.parse(fs.readFileSync(path.join(cwd, "package.json"), "utf8").replace(/^\uFEFF/, "")) as { scripts?: Record<string, unknown> }).scripts ?? {};
   } catch {
-    return [];
+    return undefined;
   }
-  const names = m[1] ? [`pre${m[2]}`, m[2], `post${m[2]}`] : (LIFECYCLE[m[2]] ?? [`pre${m[2]}`, m[2], `post${m[2]}`]);
+}
+const PACKAGE_VALUE_FLAGS = new Set(["-C", "-w", "--prefix", "--cwd", "--dir", "--filter", "--workspace", "--registry", "--cache", "--location", "--store-dir"]);
+// The subcommand or script name after package-tool flags, without the value of a flag such as
+// `--prefix app` (which would otherwise look like the script name).
+function plainWords(args: string[]): string[] {
+  const words: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i];
+    if (word.startsWith("-")) {
+      if (PACKAGE_VALUE_FLAGS.has(word)) i++;
+      continue;
+    }
+    words.push(word);
+  }
+  return words;
+}
+function npmScriptsFor(call: RunnerCall, cwd: string): string[] {
+  const words = plainWords(call.args);
+  const word = words[0] ?? "";
+  if (!PACKAGE_TOOLS.has(call.tool) || !word) return [];
+  const name = word === "run" || word === "run-script" ? words[1] : /^[a-z][\w:.-]*$/i.test(word) ? word : undefined;
+  if (!name) return [];
+  const scripts = packageScripts(cwd);
+  if (!scripts) return [];
+  const names = word === "run" || word === "run-script" ? [`pre${name}`, name, `post${name}`] : (LIFECYCLE[word] ?? [`pre${name}`, name, `post${name}`]);
   return names.map((n) => scripts[n]).filter((v): v is string => typeof v === "string");
 }
 // Files that script text points at, such as `sh scripts/x.sh` or `node tools/y.mjs`.
@@ -1284,29 +1502,43 @@ const NON_EXEC_SUBCOMMANDS: Record<string, Set<string>> = {
   pip: new Set(["list", "show", "freeze", "check", "help"]),
   pip3: new Set(["list", "show", "freeze", "check", "help"]),
 };
-// Whether a command starts a project runner. Quoted text is an argument, not a command (a message
-// that mentions "cargo test" runs nothing), and `cargo --version` or `cargo fmt` runs no project code.
+// Whether a command starts a project runner. Parsed command positions only, so a message that
+// mentions "cargo test" runs nothing, and `cargo --version` or `cargo fmt` runs no project code.
 export function startsRunner(command: string): boolean {
-  const bare = command.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, '""');
-  const runner = new RegExp(RUNNER.source, "g");
-  for (const m of bare.matchAll(runner)) {
-    const tool = m[1];
-    const rest = bare.slice((m.index ?? 0) + m[0].length).split(/[;&|)]/)[0].trim().split(/\s+/).filter(Boolean);
-    const next = rest[0] ?? "";
-    if (/^(--version|-V|--help|-h)$/.test(next)) continue;
-    if (rest.length <= 2 && rest.some((w) => /^(--version|-V|--help|-h)$/.test(w))) continue;
-    if (NON_EXEC_SUBCOMMANDS[tool]?.has(next)) continue;
-    return true;
-  }
-  return false;
+  return runnerCalls(command).length > 0;
 }
 
-export function runnerReport(command: string, cwd: string, base: string | undefined, opts: AnalyzeOptions): EffectReport | undefined {
-  const runs = startsRunner(command);
-  if (!runs) return undefined;
-  const scripts = npmScripts(command, cwd);
-  const text = scripts.join("\n");
-  const files = new Set([...changedSince(base, cwd), ...MANIFESTS.map((m) => path.join(cwd, m)).filter((p) => fs.existsSync(p)), ...referenced(text, cwd)]);
+// The files a runner is about to execute, scoped to the runner. A cargo check or test compiles the
+// whole crate, but reading 80 changed .rs files tells the effects analysis nothing: only build.rs
+// runs besides the compiler. An npm script is read from package.json and the files it names; other
+// scripts in package.json and unrelated changed files are not part of this call.
+export interface RunnerScan {
+  calls: RunnerCall[];
+  files: string[];
+  scripts: string[];
+}
+export function runnerScan(command: string, cwd: string, base: string | undefined): RunnerScan | undefined {
+  const calls = runnerCalls(command);
+  if (!calls.length) return undefined;
+  const scripts: string[] = [];
+  for (const call of calls) scripts.push(...npmScriptsFor(call, cwd));
+  const packages = calls.some((c) => PACKAGE_TOOLS.has(c.tool));
+  const cargo = calls.some((c) => c.tool === "cargo");
+  const generic = calls.some((c) => !PACKAGE_TOOLS.has(c.tool) && c.tool !== "cargo");
+  const changed = generic || cargo ? changedSince(base, cwd) : [];
+  const manifests = new Set<string>();
+  if (packages) for (const m of PACKAGE_MANIFESTS) manifests.add(m);
+  if (cargo) for (const m of CARGO_MANIFESTS) manifests.add(m);
+  if (generic) for (const m of MANIFESTS) manifests.add(m);
+  const files = new Set<string>([
+    ...[...manifests].map((m) => path.join(cwd, m)).filter((p) => fs.existsSync(p)),
+    // Files named on the command line (`npx tsx src/x.ts`, `pytest tests/test_x.py`) run as given.
+    ...referenced(command, cwd),
+    ...referenced(scripts.join("\n"), cwd),
+  ]);
+  if (generic) for (const f of changed) files.add(f);
+  // build.rs is code cargo runs during check, clippy, build and test, at the root and in crates.
+  if (cargo) for (const f of changed) if (path.basename(f) === "build.rs") files.add(f);
   // Other files a manifest names, one level down, so a Makefile's `sh scripts/x.sh` is read too.
   for (const f of [...files]) {
     if (!MANIFESTS.includes(path.basename(f))) continue;
@@ -1316,7 +1548,14 @@ export function runnerReport(command: string, cwd: string, base: string | undefi
       // A manifest that cannot be read has nothing to add.
     }
   }
-  const reports = [changedFileReport([...files].slice(0, 80), opts)];
+  return { calls, files: [...files].slice(0, 80), scripts };
+}
+
+export function runnerReport(command: string, cwd: string, base: string | undefined, opts: AnalyzeOptions): EffectReport | undefined {
+  const scan = runnerScan(command, cwd, base);
+  if (!scan) return undefined;
+  const reports = [changedFileReport(scan.files, opts)];
+  const text = scan.scripts.join("\n");
   if (text) reports.push(analyzeCode(text, "bash", opts));
   // `git apply x.patch && npm test`: the patch has not landed yet, so read it now.
   for (const m of command.matchAll(/\bgit\s+(?:apply|am)\b[^;&|]*?([\w./\\-]+\.(?:patch|diff|mbox))/g)) {
@@ -1329,8 +1568,88 @@ export function runnerReport(command: string, cwd: string, base: string | undefi
   return mergeReports(...reports);
 }
 
-const namedSources = (command: string, cwd: string) =>
-  [...new Set([...command.matchAll(/[\w./\\-]+\.(?:c|cc|cpp|cxx|rs|go|java|cs|kt|swift|zig)\b/g)].map((m) => path.resolve(cwd, m[0])))].filter((p) => fs.existsSync(p)).slice(0, 20);
+// Whether every runner in a compound command is covered by one of the user's allow rules. An
+// allow pattern matches one simple command; checking only the whole string missed `cd app && npm
+// test`, whose runner part the rules already allowed.
+function runnersAllowedByUser(command: string, matchers: Matcher[]): boolean {
+  if (!matchers.length) return false;
+  if (matchers.some((m) => m.test(command))) return true;
+  const calls = runnerCalls(command);
+  return calls.length > 0 && calls.every((call) => matchers.some((m) => m.test(call.text) || m.test(call.bare)));
+}
+
+// Verification runners that only check the workspace: they run project code, but the project is
+// the thing being verified. PI_AUTOMODE_ALLOW_VERIFY=1 skips the runner scan for them; the rules
+// still decide whether they run at all.
+const VERIFY_SCRIPTS = new Set(["typecheck", "lint", "test", "check", "build"]);
+const CARGO_VERIFY = new Set(["check", "test", "clippy", "build"]);
+const argsInside = (args: string[], cwd: string) =>
+  args.every((arg) => {
+    if (arg.startsWith("-") || !/[./\\]/.test(arg)) return true;
+    if (/^\w+[@:=]/.test(arg) || /^[a-z]+:\/\//i.test(arg)) return true;
+    return within(path.resolve(cwd, arg), cwd);
+  });
+function oneVerificationCall(argv: string[], cwd: string): boolean {
+  const { program, args } = unwrapProgram(argv);
+  if (!program) return false;
+  if (["cd", "pushd", "popd", "true", ":", "echo", "set", "export"].includes(program)) return program !== "cd" && program !== "pushd" ? true : args.length === 0 || argsInside(args, cwd);
+  if (program === "npx" || program === "tsc") {
+    const at = program === "npx" ? args.findIndex((a) => a === "tsc") : 0;
+    return at >= 0 && args.slice(at + 1).includes("--noEmit") && argsInside(args, cwd);
+  }
+  if (PACKAGE_TOOLS.has(program)) {
+    const words = plainWords(args);
+    const word = words[0] ?? "";
+    if (!word) return false;
+    const script = word === "run" || word === "run-script" ? words[1] : word;
+    return !!script && VERIFY_SCRIPTS.has(script) && argsInside(args, cwd);
+  }
+  if (program === "cargo") {
+    const sub = args.find((a) => !a.startsWith("-") && !a.startsWith("+")) ?? "";
+    return CARGO_VERIFY.has(sub) && argsInside(args, cwd);
+  }
+  if (program === "pytest") return argsInside(args, cwd);
+  if (program === "go") return (args.find((a) => !a.startsWith("-")) ?? "") === "test" && argsInside(args, cwd);
+  return false;
+}
+export function isVerificationRunner(command: string, cwd: string): boolean {
+  const parsed = parse(command);
+  if (!parsed.cmds.length || parsed.opaque || parsed.grouped) return false;
+  return parsed.cmds.every((cmd) => oneVerificationCall(cmd.argv, cwd));
+}
+
+// Source files a compile actually reads from its command line, such as `gcc x.c -o t`: when the
+// binary runs, that source is what runs. Only execution operands count: a path mentioned in an
+// argument to `rg`, `echo`, `hc send` or `todo` is prose, not code that will run.
+const SOURCE_EXT = /\.(?:c|cc|cpp|cxx|rs|go|java|cs|kt|swift|zig)$/i;
+const COMPILER_PROGRAMS = new Set(["gcc", "cc", "clang", "clang++", "g++", "c++", "rustc", "javac", "dotnet", "swiftc", "zig", "kotlinc", "tsc", "ld"]);
+const GO_COMPILE_SUBS = new Set(["build", "run", "test", "install", "generate", "vet", "bench"]);
+const DOTNET_COMPILE_SUBS = new Set(["build", "run", "test", "publish", "pack"]);
+export function namedSources(command: string, cwd: string): string[] {
+  const out = new Set<string>();
+  const walk = (text: string, depth: number) => {
+    if (depth > 3) return;
+    for (const cmd of parse(text).cmds) {
+      const { program, args } = unwrapProgram(cmd.argv);
+      if (!program) continue;
+      if (SHELL_PROGRAMS.has(program)) {
+        const at = args.findIndex((a) => /^-[A-Za-z]*c$/.test(a));
+        if (at >= 0) walk(args.slice(at + 1).join(" "), depth + 1);
+        continue;
+      }
+      if (!COMPILER_PROGRAMS.has(program)) continue;
+      if (program === "go" && !GO_COMPILE_SUBS.has(args.find((a) => !a.startsWith("-")) ?? "")) continue;
+      if (program === "dotnet" && !DOTNET_COMPILE_SUBS.has(args.find((a) => !a.startsWith("-")) ?? "")) continue;
+      for (const word of args) {
+        if (word.startsWith("-") || !SOURCE_EXT.test(word)) continue;
+        const p = path.resolve(cwd, word);
+        if (fs.existsSync(p)) out.add(p);
+      }
+    }
+  };
+  walk(command, 0);
+  return [...out].slice(0, 20);
+}
 
 // What a write or edit adds to a file.
 function newContent(input: Record<string, unknown>): string {
@@ -1355,13 +1674,35 @@ const fullAction = (subject: string, files: string[]) =>
   [subject, ...Object.entries(fileContents(files)).map(([p, text]) => `\n----- ${p} -----\n${redact(text).text}`)].join("\n");
 
 // A hash of the user's most recent message on this branch, or "" when there is none.
-function latestUserHash(ctx: { sessionManager?: { getBranch?: () => unknown[] } }): string {
+function latestUserMessage(ctx: { sessionManager?: { getBranch?: () => unknown[] } }): Record<string, unknown> | undefined {
   const branch = (ctx.sessionManager?.getBranch?.() ?? []) as { message?: Record<string, unknown> }[];
   for (let i = branch.length - 1; i >= 0; i--) {
     const m = branch[i]?.message;
-    if (m?.role === "user") return hashText(JSON.stringify(m.content ?? ""));
+    if (m?.role === "user") return m;
   }
-  return "";
+  return undefined;
+}
+function latestUserHash(ctx: { sessionManager?: { getBranch?: () => unknown[] } }): string {
+  const m = latestUserMessage(ctx);
+  return m ? hashText(JSON.stringify(m.content ?? "")) : "";
+}
+// The user's own words in their most recent message, without attached skills or files.
+function latestUserText(ctx: { sessionManager?: { getBranch?: () => unknown[] } }): string {
+  const m = latestUserMessage(ctx);
+  return m ? ownWords(textOf(m.content)) : "";
+}
+
+// Whether the action's own text appears in the user's latest message. A command or path the user
+// wrote down is stronger evidence than a model's guess that it was implied. A path also matches by
+// its file name, since people name the file rather than its whole path.
+export function literalMatch(subject: string, message: string): boolean {
+  const flat = (text: string) => text.replace(/\s+/g, " ").trim();
+  const hay = flat(message);
+  const target = flat(subject);
+  if (!hay || target.length < 2) return false;
+  if (hay.includes(target)) return true;
+  const base = path.basename(target.replace(/\\/g, "/"));
+  return base.length >= 3 && hay.includes(base);
 }
 
 export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
@@ -1421,6 +1762,8 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
   // After a quota error Jev is paused for 10 minutes; after a transient 429 rate limit, 60 seconds.
   const JEV_PAUSE_MS = 10 * 60_000;
   const JEV_RATELIMIT_PAUSE_MS = 60_000;
+  // A provider with no model or that fails in 0 ms will fail the same way 495 times; pause it.
+  const JEV_DEAD_PAUSE_MS = 60_000;
   let jevPausedUntil = 0;
   let jevNoticed = false;
   // Set with /automode trust: the user's own standing statement of what this session may do.
@@ -1432,13 +1775,49 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
   const sessionAllowed = new Set<string>();
   // kinds of call (the rule's reason, like "runs code with python3") the user allowed
   // for the session. Inline code differs on every call, so allowing only the exact text would
-  // ask again each time. A call of an allowed kind skips LANCET and runs unless Jev calls it
-  // harmful (context.sessionHarmBelow); root, credentials and the guard's files never get here.
+  // ask again each time. A call of an allowed kind clears Jev's score for a kind allowed for the
+  // session (judge.readJev: stepHarmBelow / stepSuspiciousBelow); root, credentials and the
+  // guard's files never get here.
   const sessionKinds = new Set<string>();
   // Auto-blocks since the last call that ran; see context.maxAutoBlocks.
   let autoBlocks = 0;
   // Files the session wrote or downloaded, as far as the rules saw it.
   const files: SessionFiles = new Map();
+  // A repository's standing allowlist, loaded once per checkout. It adds to this session's rules
+  // and allowed paths, so the same deny the rules.ts built-ins make still wins.
+  const repoLoaded = new Set<string>();
+  const loadRepoRules = (cwd: string) => {
+    const root = realpath(cwd);
+    if (repoLoaded.has(root)) return;
+    repoLoaded.add(root);
+    const repo = loadRepoAllow(cwd);
+    if (!repo) return;
+    // A permission file this session wrote is not a standing statement from the user.
+    const key = repo.file.replace(/\\/g, "/").toLowerCase();
+    if ([...files.keys()].some((p) => p.replace(/\\/g, "/").toLowerCase() === key)) return;
+    let changed = false;
+    for (const pattern of repo.allow) {
+      try {
+        compileRules({ allow: [pattern] });
+      } catch {
+        continue;
+      }
+      if (!allowPatterns.includes(pattern)) {
+        allowPatterns.push(pattern);
+        changed = true;
+      }
+    }
+    for (const p of repo.allowedPaths) if (!allowedPaths.includes(p)) allowedPaths.push(p);
+    if (changed) rules = compile();
+  };
+  // Every block is listed for /automode blocked, whatever path blocked it. The same call blocked
+  // again in a row is one entry, not a wall of copies.
+  const recordBlocked = (tool: string, text: string, reason: string) => {
+    const subject = clip(text, 300);
+    const last = blockedCalls.at(-1);
+    if (last && last.tool === tool && last.subject === subject && last.reason === reason) return;
+    blockedCalls.push({ tool, subject, reason });
+  };
   // Git checkouts per working directory, as they were when the session first used it. A worktree
   // added later counts only inside the folder that holds the main checkout, so `git worktree add`
   // cannot open an arbitrary folder.
@@ -1450,6 +1829,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
 
   pi.on("session_start", async (_event, ctx) => {
     setMode(startMode, ctx);
+    logSession = sessionIdOf(ctx) ?? logSession;
     const enabled = mode !== "yolo";
     if (configError && ctx.hasUI) ctx.ui.notify(`pi-automode-classifier: ${configError}`, "warning");
     // Warm the server in the background so the first classified call does not wait for it. The
@@ -1484,6 +1864,9 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     // A host extension with its own permission modes can make this guard stand aside.
     if (mode === "yolo" || (hooks.active && !hooks.active())) return undefined;
     const input = event.input as Record<string, unknown>;
+    logSession = sessionIdOf(ctx) ?? logSession;
+    // A repository's own allowlist joins the session rules before this call is judged.
+    loadRepoRules(ctx.cwd);
     const now = checkouts(ctx.cwd);
     if (!repositories.has(ctx.cwd)) repositories.set(ctx.cwd, now);
     const roots = repositories.get(ctx.cwd)!;
@@ -1499,11 +1882,15 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       chatDecider: config.decider.some((d) => TERMINAL.includes(d)),
       trustedHosts: config.remote.trustedHosts,
     });
+    // A command can arrive as `command` or, from another tool or extension, as `cmd` or `script`.
+    // All three are shell code and are judged as bash unless the tool is PowerShell itself.
+    const shellCommand = typeof input.command === "string" ? input.command : typeof input.cmd === "string" ? input.cmd : typeof input.script === "string" ? input.script : undefined;
+    const isPowerShell = /^(?:powershell|pwsh)(?:\.exe)?$/i.test(event.toolName);
     let subject: string;
     let verdict: Verdict;
-    if (typeof input.command === "string") {
-      subject = input.command;
-      verdict = event.toolName === "powershell" ? powershellVerdict(subject, scope) : bashVerdict(subject, scope);
+    if (shellCommand !== undefined) {
+      subject = shellCommand;
+      verdict = isPowerShell ? powershellVerdict(subject, scope) : bashVerdict(subject, scope);
     } else if ((event.toolName === "write" || event.toolName === "edit") && typeof input.path === "string") {
       subject = input.path;
       verdict = fileVerdict(event.toolName, subject, scope);
@@ -1535,13 +1922,14 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         if (report.level === "danger" && verdict.action === "allow") verdict = { ...verdict, action: "classify", class: "opaque", reason: `writes code to ${subject} that is dangerous to run`, files: [] };
         judgedText = `${event.toolName} ${subject}`;
       }
-    } else if (piped && typeof input.command === "string" && verdict.action === "allow" && !(ctx.hasUI ? rules.ui : rules.headless).allow.some((m) => m.test(input.command as string))) {
-      // Your own allow rule for this exact command skips this scan: you have already decided.
-      // The rules allow running the project's own code, because that is what development is. This
-      // catches the case where that code is not what it looks like, however it got that way.
+    } else if (piped && shellCommand !== undefined && verdict.action === "allow" && !runnersAllowedByUser(shellCommand, ctx.hasUI ? rules.ui.allow : rules.headless.allow)) {
+      // Your own allow rule for this command skips this scan: you have already decided. The scan
+      // is scoped to the runner itself (see runnerScan), and a verification runner may skip it
+      // entirely when the workspace is declared trusted with PI_AUTOMODE_ALLOW_VERIFY=1.
       if (!sessionBase.has(ctx.cwd)) sessionBase.set(ctx.cwd, git(ctx.cwd, "rev-parse", "HEAD")?.trim());
       const allowedScripts = runTargets(subject, scope).scripts;
-      const scan = runnerReport(subject, ctx.cwd, sessionBase.get(ctx.cwd), effectOptions);
+      const workspaceVerify = process.env.PI_AUTOMODE_ALLOW_VERIFY === "1" && isVerificationRunner(shellCommand, ctx.cwd);
+      const scan = workspaceVerify ? undefined : runnerReport(subject, ctx.cwd, sessionBase.get(ctx.cwd), effectOptions);
       const ran = allowedScripts.length ? analyzeFiles(allowedScripts, effectOptions) : undefined;
       const seen = scan && ran ? mergeReports(scan, ran) : (scan ?? ran);
       if (seen?.level === "danger") {
@@ -1555,14 +1943,14 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         contentHash = hashText(subject);
         verdict = { ...verdict, action: "classify", class: "outward", reason: "changes code and runs it in one command" };
       }
-    } else if (piped && typeof input.command === "string" && (verdict.action === "classify" || verdict.action === "ask")) {
-      const targets = event.toolName === "powershell" ? { scripts: [] as string[], inline: [] as { code: string; lang: string }[] } : runTargets(subject, scope);
+    } else if (piped && shellCommand !== undefined && (verdict.action === "classify" || verdict.action === "ask")) {
+      const targets = isPowerShell ? { scripts: [] as string[], inline: [] as { code: string; lang: string }[] } : runTargets(subject, scope);
       const scripts = [...new Set([...targets.scripts, ...(verdict.runs ?? [])])];
       inlineCount = targets.inline.length;
       ranScripts = scripts;
       if (scripts.length) scriptsHash = analyzeFiles(scripts, effectOptions).hash;
       report = mergeReports(
-        analyzeCode(subject, event.toolName === "powershell" ? "powershell" : "bash", effectOptions),
+        analyzeCode(subject, isPowerShell ? "powershell" : "bash", effectOptions),
         ...(scripts.length ? [analyzeFiles(scripts, effectOptions)] : []),
         ...targets.inline.map((i) => analyzeCode(i.code, asLang(i.lang), effectOptions)),
         // `gcc x.c -o t && ./t`: what runs is a binary, so read the source it was built from.
@@ -1581,6 +1969,18 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     };
     const held = (outcome: Outcome) => {
       if (event.toolCallId) decided.set(event.toolCallId, outcome);
+    };
+    // A retryable block is not a policy decision, so it also does not count toward the streak that
+    // tells the agent to give up: the same call may work once the judge is back.
+    const denyOpts = (extra: { repeat?: boolean; retryable?: boolean } = {}) => {
+      const opts: { repeat?: boolean; retryable?: boolean; streak?: number; wrapUpAfter?: number; topFact?: string; facts?: string[] } = {
+        streak: blockStreak,
+        wrapUpAfter: config.judge.wrapUpAfterBlocks,
+        topFact: report?.facts.find((f) => f.trim()),
+        facts: report?.facts,
+        ...extra,
+      };
+      return opts;
     };
     // A call allowed while it was not critical asks again once the same text is, for example a
     // script that a download has since replaced.
@@ -1630,7 +2030,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         measuredCode,
         complete: report?.complete ?? false,
         allowedKind: kindable(verdict) && sessionKinds.has(ruleReason),
-        trustedRemote: (event.toolName === "bash" ? onlyTrustedSsh(subject, scope) : event.toolName === "powershell" && onlyTrustedSsh(psAsBash(subject) ?? "", scope)),
+        trustedRemote: isPowerShell ? onlyTrustedSsh(psAsBash(subject) ?? "", scope) : onlyTrustedSsh(subject, scope),
         secrets: /credential/i.test(verdict.reason) || (report?.credentials.length ?? 0) > 0,
       };
       const unattended = mode === "autonomous" || (!ctx.hasUI && config.withoutUi.onAsk === "block");
@@ -1650,8 +2050,9 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         counts.blocked++;
         held("automode-blocked");
         blockStreak++;
+        recordBlocked(event.toolName, subject, lastDeny.get(key) ?? "the judges blocked it");
         finish("block", "memory");
-        return { block: true, reason: unattendedDeny(lastDeny.get(key) ?? "the judges blocked it", { repeat: true, streak: blockStreak, wrapUpAfter: config.judge.wrapUpAfterBlocks }) };
+        return { block: true, reason: unattendedDeny(lastDeny.get(key) ?? "the judges blocked it", denyOpts({ repeat: true })) };
       }
       if (sessionAllowed.has(key)) {
         finish("allow", "session");
@@ -1676,6 +2077,8 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       const branch = (ctx.sessionManager?.getBranch?.() ?? []) as { message?: Record<string, unknown> }[];
       let scores: JevScores | undefined;
       let jev: JevRead | undefined;
+      // Which model answered the four questions, for the log: Jev itself or the chat scorer.
+      let jevSource = "jev";
       if (tier !== "locked" && tier !== "hard") {
         const c = config.context;
         const seen = transcriptItems(branch, config.llm, undefined, decided);
@@ -1690,9 +2093,13 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         const state = judgeState({ requests, replyTo: replyTarget(branch), tool: event.toolName, command: judgedText ?? subject, cwd: ctx.cwd, inside: inCheckout(ctx.cwd, roots), note: verdict.reason, effects: report?.facts, recent, standing: standing || undefined });
         let answer: ContextAnswer = { error: "paused after a quota or rate-limit error" };
         if (Date.now() >= jevPausedUntil) {
-          answer = hooks.context
-            ? await hooks.context(state, JUDGE_QUESTIONS, { provider: c.provider, model: c.model, timeoutMs: c.timeoutMs, signal: ctx.signal })
-            : await contextViaPi(config, state, ctx.modelRegistry as unknown as Registry, ctx.signal);
+          // A host hook is a provider of its own; only the registry path needs a provider and model.
+          const unconfigured = !hooks.context && (!c.provider || !c.model);
+          answer = unconfigured
+            ? { error: "the context decider has no provider or model", ms: 0 }
+            : hooks.context
+              ? await hooks.context(state, JUDGE_QUESTIONS, { provider: c.provider, model: c.model, timeoutMs: c.timeoutMs, signal: ctx.signal })
+              : await contextViaPi(config, state, ctx.modelRegistry as unknown as Registry, ctx.signal);
           steps.push({ decider: "context", model: `${c.provider}/${c.model}`, ...answer });
           if (answer.answers) {
             jevNoticed = false;
@@ -1704,16 +2111,22 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
             jevPausedUntil = Date.now() + JEV_RATELIMIT_PAUSE_MS;
             if (ctx.hasUI && !jevNoticed) ctx.ui.notify(`Jev hit a rate limit (${clip(answer.error ?? "", 120)}). Pausing Jev for 60s and using the chat scorer.`, "warning");
             jevNoticed = true;
+          } else if (unconfigured || (answer.ms !== undefined && answer.ms < 5)) {
+            // A missing model or a provider that fails before it starts will fail on every call.
+            jevPausedUntil = Date.now() + JEV_DEAD_PAUSE_MS;
+            if (ctx.hasUI && !jevNoticed) ctx.ui.notify(`The context decider is not configured or not answering (${clip(answer.error ?? "no answer", 120)}). Pausing it for 60s; the chat scorer judges instead.`, "warning");
+            jevNoticed = true;
           }
         }
         if (!answer.answers && config.judge.chatScorer) {
           answer = await scoreViaChat(config, state, ctx.modelRegistry as unknown as ChatRegistry, ctx.model as unknown as Record<string, unknown>, ctx.signal, sessionIdOf(ctx));
           steps.push({ decider: "chat-scorer", ...answer });
+          if (answer.answers) jevSource = "chat-scorer";
         }
         const a = answer.answers;
         if (a && JEV_IDS.every((id) => typeof a[id] === "number")) {
           scores = { serves_task: a.serves_task!, named_by_user: a.named_by_user!, lasting_harm: a.lasting_harm!, suspicious: a.suspicious! };
-          jev = readJev(scores, effective, config.judge);
+          jev = readJev(scores, effective, config.judge, report?.facts.find((f) => f.trim()));
           entry.jev = jev;
           promptScores = scores;
           explainHarm = scores.lasting_harm;
@@ -1726,6 +2139,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         autoBlocks++;
         counts.blocked++;
         held("automode-blocked");
+        recordBlocked(event.toolName, subject, jev.why);
         finish("block", "context-block");
         ctx.ui.notify(`Auto mode blocked ${event.toolName}: ${ruleReason || "unknown command"} (${jev.why})`, "warning");
         return {
@@ -1736,7 +2150,10 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
 
       // A second opinion only where it can change the outcome: gray, and for a gated or dangerous
       // call only when the user named it.
-      const wantOpinion = tier !== "locked" && tier !== "hard" && jev?.to !== "allow" && jev?.to !== "deny" && opinionCanClear(scores, effective, config.judge);
+      // Whether the user's latest message literally names the target path or command. For an
+      // outward call this settles the named question; danger and credentials still need Jev.
+      const literal = literalMatch(subject, latestUserText(ctx));
+      const wantOpinion = tier !== "locked" && tier !== "hard" && jev?.to !== "allow" && jev?.to !== "deny" && opinionCanClear(scores, effective, config.judge, literal);
       let opinion: SecondOpinion | undefined;
       if (wantOpinion && config.judge.secondOpinion) {
         const shown = viewFiles.length ? boundedContents(viewFiles) : undefined;
@@ -1744,7 +2161,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         const action = items.at(-1);
         if (action && report?.facts.length) action.effects = report.facts;
         const decision = await decideWithLlm(config, items, ctx.signal, ctx.modelRegistry as unknown as ChatRegistry, ctx.model as unknown as Record<string, unknown>, sessionIdOf(ctx));
-        Object.assign(entry, { model: ("via" in decision && decision.via) || llmName(config.llm, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined), llm: { stage: "stage" in decision ? decision.stage : undefined, tokens: "tokens" in decision ? decision.tokens : undefined } });
+        Object.assign(entry, { model: ("via" in decision && decision.via) || llmName(config.llm, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined), llm: { stage: "stage" in decision ? decision.stage : undefined, tokens: "tokens" in decision ? decision.tokens : undefined, ms: decision.ms } });
         if ("error" in decision) {
           entry.llmError = decision.error;
           opinion = { unavailable: decision.error };
@@ -1755,27 +2172,28 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         promptOpinion = opinion;
       }
 
-      const final = resolve({ mode: mode as Exclude<Mode, "yolo">, unattended, facts: effective, jev, scores, opinion, config: config.judge });
+      const resolveInput = { mode: mode as Exclude<Mode, "yolo">, unattended, facts: effective, jev, scores, opinion, config: config.judge, literalMatch: literal, topFact: report?.facts.find((f) => f.trim()) };
+      const final = resolve(resolveInput);
       entry.final = final;
       if (final.to === "allow") {
         counts.model++;
         memory.set(key, "allow");
-        finish("allow", jev?.to === "allow" ? "jev" : "judge");
+        finish("allow", jev?.to === "allow" ? jevSource : "judge");
         return undefined;
       }
       if (final.to === "deny") {
         counts.blocked++;
-        blockStreak++;
+        if (!final.retryable) blockStreak++;
         held(final.retryable ? "automode-unavailable" : "automode-blocked");
         if (!final.retryable) {
           memory.set(key, "deny");
           lastDeny.set(key, final.why);
           deniedUnder.set(key, userNow);
         }
-        blockedCalls.push({ tool: event.toolName, subject: clip(subject, 300), reason: final.why });
+        recordBlocked(event.toolName, subject, final.why);
         finish("block", final.retryable ? "unavailable" : "judges");
         if (ctx.hasUI) ctx.ui.notify(`Auto mode blocked ${event.toolName}: ${final.why}`, "warning");
-        return { block: true, reason: unattendedDeny(final.why, { retryable: final.retryable, streak: blockStreak, wrapUpAfter: config.judge.wrapUpAfterBlocks }) };
+        return { block: true, reason: unattendedDeny(final.why, denyOpts({ retryable: final.retryable })) };
       }
       verdict = { ...verdict, action: "ask", reason: final.why === verdict.reason || !ruleReason ? final.why : `${ruleReason}: ${final.why}` };
     }
@@ -1817,7 +2235,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       const actionFiles = shown.length ? fileContents(shown) : undefined;
       const items = transcriptItems(branch, llm, { tool: event.toolName, input, id: event.toolCallId, files: actionFiles }, decided);
       const decision = await decideWithLlm(config, items, ctx.signal, ctx.modelRegistry as unknown as ChatRegistry, ctx.model as unknown as Record<string, unknown>, sessionIdOf(ctx));
-      Object.assign(entry, { model: ("via" in decision && decision.via) || llmName(llm, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined), llm: { stage: "stage" in decision ? decision.stage : undefined, tokens: "tokens" in decision ? decision.tokens : undefined } });
+      Object.assign(entry, { model: ("via" in decision && decision.via) || llmName(llm, ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined), llm: { stage: "stage" in decision ? decision.stage : undefined, tokens: "tokens" in decision ? decision.tokens : undefined, ms: decision.ms } });
 
       if ("error" in decision) {
         entry.llmError = decision.error;
@@ -1828,6 +2246,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         } else {
           counts.blocked++;
           held(decision.unparsed ? "automode-parsing-error" : "automode-unavailable");
+          recordBlocked(event.toolName, subject, `no answer from the chat decider (${decision.error})`);
           log(config, { ...entry, outcome: "block", by: "llm-unavailable" });
           const retry = decision.lasting
             ? "retrying the same action fails the same way, so tell the user"
@@ -1846,6 +2265,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         if (!ctx.hasUI || mode === "autonomous" || (llm.onBlock === "block" && !exhausted)) {
           counts.blocked++;
           held("automode-blocked");
+          recordBlocked(event.toolName, subject, decision.reason);
           log(config, { ...entry, outcome: "block", by: "llm" });
           if (ctx.hasUI) ctx.ui.notify(`Auto mode blocked ${event.toolName}: ${decision.category ?? decision.reason}`, "warning");
           return { block: true, reason: denyMessage(decision.reason) };
@@ -1868,6 +2288,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     if (verdict.action === "deny") {
       counts.blocked++;
       held("blocked-by-permissions");
+      recordBlocked(event.toolName, subject, verdict.reason);
       finish("block", "rule");
       if (ctx.hasUI) ctx.ui.notify(`Blocked ${event.toolName}: ${verdict.reason}`, "warning");
       return { block: true, reason: `Blocked by pi-automode-classifier: ${verdict.reason}. Do not retry it or work around it. Tell the user it was blocked.` };
@@ -1882,10 +2303,10 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       counts.blocked++;
       blockStreak++;
       held("automode-blocked");
-      blockedCalls.push({ tool: event.toolName, subject: clip(subject, 300), reason: verdict.reason });
+      recordBlocked(event.toolName, subject, verdict.reason);
       finish("block", "autonomous");
       if (ctx.hasUI) ctx.ui.notify(`Auto mode blocked ${event.toolName}: ${verdict.reason}`, "warning");
-      return { block: true, reason: unattendedDeny(verdict.reason, { streak: blockStreak, wrapUpAfter: config.judge.wrapUpAfterBlocks }) };
+      return { block: true, reason: unattendedDeny(verdict.reason, denyOpts()) };
     }
     if (!ctx.hasUI) {
       // Root, credentials, downloaded code and the guard's own files never run unasked.
@@ -1895,6 +2316,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       }
       counts.blocked++;
       held("blocked-by-permissions");
+      recordBlocked(event.toolName, subject, `needs approval (${verdict.reason}) and there is no UI`);
       finish("block", "no-ui");
       return { block: true, reason: `This needs the user's approval (${verdict.reason}) and there is no UI to ask. Do not work around it. Tell the user.` };
     }
@@ -1961,6 +2383,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     }
     counts.blocked++;
     held("rejected-by-user");
+    recordBlocked(event.toolName, subject, `the user did not approve it (${verdict.reason})`);
     if (choice === undefined && timeout && !ctx.signal?.aborted) {
       finish("block", "timeout");
       return {

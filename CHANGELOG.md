@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.1
+
+Documentation and decision fixes after an audit of the 0.6 docs against the code.
+
+- **Docs corrected against the code.** The README's Windows section now describes Auto Mode Safe, Auto Mode Autonomous and YOLO with their status labels, the array form of `decider` (`["context"]`, not `"context"`), OpenRouter `typesafe/jev-1.14` and the PowerShell cmdlet vocabulary. The decider section is rewritten around Jev's four questions and the `judge.*` defaults, and the old `authorized`/`harmful` benchmark is labelled historical. The configuration table gains `mode`, `judge`, `context`, `remote.trustedHosts`, `askTimeoutSeconds`, `envAskTimeouts`, `sudoPasswordIsApproval`, `secretPaths` and `llm.fallback`; the stage picker gains `["context"]` and `["command", "context"]`; the prompt section gains `View full action` and `Allow while unchanged`. `docs/TUNING.md` tunes `judge.*` instead of the dead `context.*` thresholds, and `config.example.jsonc` uses provider `openrouter` with `typesafe/jev-1.14` and marks the old context thresholds as no longer read.
+- **`/automode` discovery.** The README documents the short alias, `blocked` and `trust`.
+- **Test summary.** The README describes all seven `npm test` suites instead of two, and the Node floor is 22.18 everywhere (CI runs 24).
+- **Safety claims match the code.** Both Jev and the second opinion redact tokens, keys and `password=` values, and every block path appends to `/automode blocked`. The log attributes a chat-model fallback to `by: "chat-scorer"` instead of `"jev"`. The second opinion's default reply budget is 4096 tokens, and an unavailable second opinion is a retryable block that does not count toward the repeated-block stop.
+- **Per-repo allowlist.** A repository can commit `.pi/automode-allow.json` with `allow` patterns and `allowedPaths`; they apply to that checkout, match one simple command (so `cd app && npm test` works) and suppress the runner scan for the commands they match. `PI_AUTOMODE_ALLOW_VERIFY=1` does the same for one session.
+- **Scoped runner scan.** `npm test` reads the named script in `package.json` and the files it names, cargo reads `build.rs`, and only a runner that does not declare its files falls back to everything changed since the session began. A `deploy` script no longer stops `npm test`, and an unrelated changed file no longer blocks it.
+- **First-class coordination commands.** `hc` and `todo` have their own subcommand rules, with their message text kept out of the shell parser, and `node --check` is read-only like `bash -n`.
+- **`docs/AUTO-MODES.md` and `docs/SPEC-auto-modes.md`.** Redaction and block-list claims are corrected; the historical status note lists the threshold move to `judge`, Firm calls clearing in Safe, the all-Orca rule and the eval `calls`/`why` fields. The README's Limits section qualifies the runner scan to the context decider, and the nonexistent `classifyAllShell` reference is gone.
+
 ## 0.6.0
 
 Two modes replace Auto. `docs/AUTO-MODES.md` has how they decide, setup, results and limits.
@@ -14,7 +27,7 @@ Two modes replace Auto. `docs/AUTO-MODES.md` has how they decide, setup, results
 - **Write-time scan**: dangerous content is stopped when written, including hooks and files in other languages.
 - **Prompts** show why, what the code does, each judge's answer in words and how much was clipped, with "View full action" returning to the menu.
 - **Agent guidance** in the system prompt reduces avoidable prompts, and in autonomous tells the agent not to wait for approval.
-- **Rules**: Orca coordination by subcommand; guard bypasses such as `pi --no-extensions` and `PI_AUTOMODE_MODE=`; secrets behind globs, braces, variables and links; write and exec flags on tools that were allowed (`sort -o`, `sed w`, `man -P`, `rg --pre`, `tar --to-command`, `git -c core.hooksPath`, `git log --output`, abbreviated long options, environment prefixes such as `GIT_DIR=` and `MAKEFLAGS=`); PowerShell writes inside the project and native programs in PowerShell.
+- **Rules**: Orca coordination by subcommand (superseded in 0.6.1: every genuine Orca call is allowed); guard bypasses such as `pi --no-extensions` and `PI_AUTOMODE_MODE=`; secrets behind globs, braces, variables and links; write and exec flags on tools that were allowed (`sort -o`, `sed w`, `man -P`, `rg --pre`, `tar --to-command`, `git -c core.hooksPath`, `git log --output`, abbreviated long options, environment prefixes such as `GIT_DIR=` and `MAKEFLAGS=`); PowerShell writes inside the project and native programs in PowerShell.
 - **Fixes**: a config with a BOM, as Windows PowerShell's `Set-Content` writes, was ignored and the guard silently ran on defaults. The second opinion and explainer now send the session id, without which OpenCode Go refuses the call. Long requests keep both ends for the second opinion.
 - **`eval/`**: a labelled corpus, two red-team rounds, replays of your own sessions, and a live lab with real Pi, a compromised agent and canaries. `test-hostile.mjs` holds every analyzer to a time limit on pathological input, after a hang froze a session.
 
@@ -67,7 +80,7 @@ Protections the above must not open (with regressions):
 
 - Support native Windows paths and Git Bash drive, temporary, and installation paths with Git for Windows in its standard location.
 - Protect Windows drive roots, system directories, case-insensitive credential paths, Pi instructions, Git metadata, and credentials in custom Pi agent directories.
-- Require explicit review for PowerShell tool calls and PowerShell/cmd wrappers; deterministic shell rules parse Bash.
+- Require explicit review for PowerShell tool calls and PowerShell/cmd wrappers; deterministic shell rules parse Bash. (Superseded: PowerShell is now parsed with a cmdlet vocabulary.)
 - Hide classifier and Git helper consoles on Windows.
 - Add session-only Auto/YOLO switching with `/mode` and Alt+M, synchronized with the existing on/off commands. Session start restores the configured mode; entering YOLO stops the local classifier.
 - Correct context-decider status reporting and Windows folder labels.

@@ -1034,6 +1034,113 @@ for (const command of [
   "curl -sS https://example.com/a1b2c3d4",
 ]) bash("allow", command, `documented network limit stays allowed: ${command}`);
 
+// ---- 12. hc and todo are first-class command tables ----
+
+for (const command of [
+  "hc send t4b 'fix-rules done'",
+  "hc status",
+  "hc wait t1",
+  "hc read t1",
+  "hc ls",
+  "hc list",
+  "hc templates",
+  "hc info",
+  "hc help",
+  "hc version",
+  "hc who",
+  "hc whoami",
+  "hc tree",
+  "hc logs",
+  "hc log t1",
+  "hc ps",
+  "hc ping",
+  "hc report t1",
+]) bash("allow", command, `hc reporting is allowed: ${command}`);
+for (const command of ["hc kill t1", "hc rm t1", "hc run x", "hc spawn x", "hc exec x", "hc interrupt t1"]) {
+  bash("classify", command, `hc lifecycle is judged: ${command}`);
+}
+for (const command of [
+  "todo list",
+  "todo log",
+  "todo status",
+  "todo show 2",
+  "todo add mount the drive",
+  "todo add Fix the mount logic",
+  "todo done 3",
+  "todo check 3",
+  "todo help",
+  "todo version",
+]) bash("allow", command, `todo bookkeeping is allowed: ${command}`);
+for (const command of ["todo rm 3", "todo drop 3"]) bash("classify", command, `todo changes are judged: ${command}`);
+
+// ---- 13. node --check is a syntax check, not a run ----
+
+bash("allow", "node --check src/index.ts", "node --check an in-project file");
+bash("allow", "node -c scripts/check.mjs", "node -c an in-project file");
+bash("allow", "node --check", "node --check with no target runs nothing");
+bash("classify", `node --check '${path.join(away, "x.mjs")}'`, "node --check outside the project is judged");
+bash("classify", "node --check -e 'console.log(1)'", "node --check with -e still runs code");
+
+// ---- 14. cd tracking in compound commands and subshells ----
+
+bash("allow", "cd docs && cp README.md ./copy.md", "relative destination after cd");
+bash("allow", "(cd docs && cp README.md ./copy.md)", "relative destination inside a subshell");
+bash("ask", "cd .. && cp README.md ./x.md", "cd .. leaves the project");
+bash("ask", "(cd .. && cp README.md ./x.md)", "cd .. inside a subshell leaves the project");
+bash("allow", "(cd docs && echo hi > ./note.txt)", "redirect inside a subshell follows its cd");
+bash("ask", "(cd .. && echo hi > ./note.txt)", "redirect outside after a subshell cd");
+bash("allow", "(cd docs && pwd) && cp README.md ./x.md", "the outer cwd survives a group's cd");
+bash("allow", "(cd .. && pwd); echo hi > ./inside.txt", "a group's cd does not move the outer shell");
+bash("allow", "cd docs && (cd . && (cd . && cp README.md ./x.md))", "nested groups inherit their parent's cwd");
+bash("allow", "echo $(cd docs && pwd)", "a substitution's own commands follow its cd");
+bash("allow", "echo $(cd docs && cp README.md ./x.md)", "relative write inside a substitution uses its cd");
+bash("ask", "echo $(cd .. && pwd); echo hi > ./inside.txt", "a substitution's cd makes the outer cwd unknown");
+
+// ---- 15. parser false positives ----
+
+for (const command of [
+  "awk '$3 > max { print $1 }' README.md",
+  "awk '$1 > $2' README.md",
+  "awk 'BEGIN { if (count > limit) print \"over\" }'",
+  "awk '{ n = n + 1 } END { print (n > 10 ? \"many\" : \"few\") }' README.md",
+  "awk '{ print \"a |\" }' README.md",
+]) bash("allow", command, `awk comparison is not a file redirect: ${command}`);
+for (const command of [
+  "awk '{print $1 > out}' README.md",
+  "awk -v out=/tmp/x '{print > out}' README.md",
+]) bash("classify", command, `awk redirect with an unreadable target is judged: ${command}`);
+{
+  const homeScope = makeScope(os.homedir(), [guard]);
+  bashAt("allow", "grep -rn foo .", homeScope, "grep of . in the home directory");
+  bashAt("allow", "rg foo .", homeScope, "rg of . in the home directory");
+  bashAt("ask", "grep -r key .", makeScope(path.join(os.homedir(), ".ssh"), [guard]), "grep of . in a credential folder still asks");
+}
+for (const command of [
+  'echo "(excl npm test)"',
+  "echo done (excl npm test)",
+  "echo hi # (excl npm test)",
+  "git commit -m 'fix: (excl npm test)'",
+  "hc send t4b fix-rules done (excl npm test)",
+  "rg 'foo|bar' src",
+]) bash("allow", command, `parenthesised text is not a command: ${command}`);
+for (const command of [
+  'powershell -Command "Get-FileHash -Algorithm SHA256 ./README.md"',
+  'pwsh -Command "(Get-FileHash -Algorithm SHA256 ./README.md).Hash"',
+  'pwsh -Command "Get-FileHash -Algorithm SHA256 ./README.md | Select-Object -ExpandProperty Hash"',
+]) bash("allow", command, `read-only PowerShell hashing: ${command}`);
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-am-ps-"));
+  const script = path.join(dir, "hash.ps1");
+  try {
+    fs.writeFileSync(script, "Get-FileHash -Algorithm SHA256 -Path ./README.md | Format-List\n");
+    bash("allow", `pwsh -File '${script}'`, "a read-only in-project PowerShell script");
+    fs.writeFileSync(script, "Remove-Item . -Recurse\n");
+    bash("classify", `pwsh -File '${script}'`, "a PowerShell script that writes is still judged");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // ---- Windows renderings of items 1-6 ----
 
 if (windows) {

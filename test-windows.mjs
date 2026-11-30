@@ -25,6 +25,18 @@ for (const tail of [".aws/credentials", ".ssh/id_ed25519", ".codex/auth.json", "
   const bashPath = native.replace(/\\/g, "/").replace(/^([a-z]):/i, (_m, d) => `/${d.toLowerCase()}`);
   check(bashVerdict(`cat '${bashPath}'`, scope()).action, "ask", `Git Bash credential path ${tail}`);
 }
+// A backslash spelling is still the Windows path it names, never a project-relative name.
+const nativeCredential = path.join(os.homedir(), ".aws", "credentials");
+check(bashVerdict("cat C:\\pi-automode-test\\.aws\\credentials", scope()).action, "ask", "unquoted backslash credential path");
+check(bashVerdict(`cat "${nativeCredential}"`, scope()).action, "ask", "double-quoted backslash credential path");
+check(bashVerdict(`cat '${nativeCredential}'`, scope()).action, "ask", "single-quoted backslash credential path");
+const systemFile = path.join(process.env.SystemRoot, "pi-automode-windows-test.txt");
+check(fileVerdict("write", systemFile, scope()).action, "ask", "backslash write outside the working directory");
+check(bashVerdict(`cp notes.txt "${systemFile}"`, scope()).action, "ask", "bash cp to a backslash path outside");
+check(fileVerdict("write", "D:\\pi-automode-outside\\note.txt", scope()).action, "ask", "drive path outside the working directory");
+check(bashVerdict('echo x > "D:\\pi-automode-outside\\note.txt"', scope()).action, "ask", "redirect to a drive path outside");
+check(readVerdict("read", "\\\\server\\share\\.aws\\credentials", scope())?.action, "ask", "UNC credential path");
+check(bashVerdict('cp notes.txt \\\\server\\share\\note.txt', scope()).action, "ask", "UNC write outside the working directory");
 for (const target of [".pi/settings.json", ".PI/extensions/test.ts", "agents.md", "CLAUDE.MD"]) {
   check(fileVerdict("write", path.join(project, target), scope()).action, "ask", `protect Pi instructions ${target}`);
 }

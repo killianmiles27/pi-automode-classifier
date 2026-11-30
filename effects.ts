@@ -48,6 +48,11 @@ export interface AnalyzeOptions {
   maxFiles?: number;
   maxDepth?: number;
   maxBytes?: number;
+  // The package.json scripts a command will run, by name. When set, changedFileReport reads only
+  // these scripts: `npm run typecheck` must not inherit a deploy script's effects.
+  scripts?: string[];
+  // A single package.json script name; the same as scripts: [script].
+  script?: string;
 }
 
 const DEFAULTS = { maxFiles: 40, maxDepth: 3, maxBytes: 2 * 1024 * 1024 };
@@ -165,6 +170,23 @@ function looksPathLike(s: string): boolean {
   if (!s || s.startsWith("-")) return false;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) return false;
   return /[\\/]/.test(s) || s.startsWith("~") || /^[A-Za-z]:/.test(s) || s.startsWith(".");
+}
+
+// Paths in documentation, UI copy and test fixtures. A real credential read names the reader's
+// own home; these name a placeholder that only looks like one, so they must not become a
+// credential or an outside-project path. "me", "dev" and "user" stay real: they appear in
+// ordinary home directories.
+const PLACEHOLDER_USER =
+  /(?:^|[\\/])(?:Users|home)[\\/](?:you|your[-_. ]?name|your[-_]?user|yourusername|username|user[-_]?name|%USERNAME%|example|placeholder|<user>|<username>)(?=[\\/]|$)/i;
+const PLACEHOLDER_GENERIC =
+  /(?:^|[\\/])(?:path[\\/]to|your[\\/]path|some[\\/]path|some[-_]dir|example[-_]dir|evil[-_]dir|placeholder|your[-_]project)(?=[\\/]|$)/i;
+function isPlaceholderPath(value: string): boolean {
+  const s = slash(String(value || "")).trim();
+  if (!s) return false;
+  if (PLACEHOLDER_USER.test(s) || PLACEHOLDER_GENERIC.test(s)) return true;
+  if (/(?:^|[\\/])\.{3}(?:[\\/]|$)/.test(s)) return true;
+  if (/(?:^|[\\/])<[^\\/>]+>(?:[\\/]|$)/.test(s)) return true;
+  return false;
 }
 
 function pathCandidates(word: string): string[] {
@@ -813,7 +835,7 @@ function secretAbs(state: State, value: string): string {
 
 function checkSecret(state: State, candidates: string[]): string | null {
   for (const raw of candidates) {
-    if (!raw) continue;
+    if (!raw || isPlaceholderPath(raw)) continue;
     const expanded = expandHomeRefs(raw, state.home);
     const forms = new Set<string>([raw, expanded, slash(raw), slash(expanded)]);
     for (const f of forms) {
@@ -4282,20 +4304,302 @@ const TEXT_DOWNLOAD_PIPE =
 // installer or a build script does when it wipes a user's files.
 const TEXT_DESTRUCTIVE =
   /\brm\s+-(?:[A-Za-z]*[rRfF][A-Za-z]*\s+)+|\bremove_dir_all\s*\(|\bremove_file\s*\(|\bos\.Remove(?:All)?\s*\(|\bunlink\s*\(|\brmdir\s*\(|\bDeleteFile\s*\(|\bsystem\s*\(|\bexec\.Command\s*\(|\bCommand::new\s*\(|\bpopen\s*\(|\/\/go:generate\b/;
-function textOutsideRef(text: string): boolean {
-  if (/\$HOME|\$\{HOME\}|%USERPROFILE%|~\/|\benv::var\(\s*["']HOME["']|\bos\.UserHomeDir|\bgetenv\(\s*["']HOME["']/.test(text)) return true;
-  if (/\b[A-Za-z]:[\\/]/.test(text)) return true;
-  // An absolute POSIX path (not division `a / b`, block comments `/*`, or URLs `//`):
-  // matches either a known top-level system directory or a multi-segment absolute path `/a/b`.
-  if (/(?:^|[\s"'(=,:;\[])\/(?![/*\s]|$)(?:(?:etc|usr|var|home|root|opt|bin|sbin|lib|srv|mnt|media|proc|sys|dev|tmp|Users|Library|Applications|System)(?:\/|[\s"'),;\]]|$)|[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)/.test(text)) return true;
-  // A parent directory traversal (`../` or `..\`), not a Rust range expression (`0..`, `.. `).
-  return /(?:^|[\s"'(=,:;\[]|\/)\.\.[\\/]/.test(text);
+// `sh -c 'rm -rf ...'` in a Makefile or an install script: the command sits in a string, so the
+// destructive word is checked against the raw statement after the wrapper is seen in code.
+const TEXT_SHELL_WRAPPER = /\b(?:bash|sh|zsh|dash|ksh|ash)\s+-[A-Za-z]*c[A-Za-z]*\b/;
+const TEXT_RM = /\brm\s+-(?:[A-Za-z]*[rRfF][A-Za-z]*\s+)+/;
+function blankRange(s: string, from: number, to: number): string {
+  const start = Math.max(0, Math.min(from, s.length));
+  const end = Math.max(start, Math.min(to, s.length));
+  return s.slice(0, start) + s.slice(start, end).replace(/[^\n]/g, " ") + s.slice(end);
+}
+
+// Rust raw strings, C++ raw strings and Go/JS backtick strings are strings: their content is text
+// for a path check but must not be mistaken for a call. Normal and character literals are handled
+// the same way. Comments are removed, except //go:generate, which is an instruction to the Go tool.
+function maskTextForDestructive(text: string): { code: string; paths: string } {
+  let code = "";
+  let paths = "";
+  const add = (from: number, to: number, asCode: boolean) => {
+    const chunk = text.slice(from, to);
+    code += asCode ? chunk : chunk.replace(/[^\n]/g, " ");
+    paths += chunk;
+  };
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    const d = text[i + 1];
+    if (c === "/" && d === "/") {
+      // `://` in a URL is not the start of a comment.
+      const scheme = text[i - 1] === ":" && /[A-Za-z][A-Za-z0-9+.-]*$/.test(text.slice(Math.max(0, i - 32), i - 1));
+      if (!scheme) {
+        // A Go generate directive is not a comment for this purpose: go runs it.
+        if (text.startsWith("go:", i + 2)) {
+          add(i, i + 2, true);
+          i += 2;
+          continue;
+        }
+        const nl = text.indexOf("\n", i);
+        const end = nl < 0 ? text.length : nl;
+        code += " ".repeat(end - i);
+        paths += " ".repeat(end - i);
+        i = end;
+        continue;
+      }
+    }
+    if (c === "/" && d === "*") {
+      const close = text.indexOf("*/", i + 2);
+      const end = close < 0 ? text.length : close + 2;
+      const chunk = text.slice(i, end).replace(/[^\n]/g, " ");
+      code += chunk;
+      paths += chunk;
+      i = end;
+      continue;
+    }
+    if (c === "r" && (d === '"' || d === "#")) {
+      let hashes = 0;
+      let open = i + 1;
+      while (text[open] === "#") {
+        hashes++;
+        open++;
+      }
+      if (text[open] === '"') {
+        const closing = '"' + "#".repeat(hashes);
+        const close = text.indexOf(closing, open + 1);
+        const end = close < 0 ? text.length : close + closing.length;
+        add(i, end, false);
+        i = end;
+        continue;
+      }
+    }
+    if (c === "R" && d === '"') {
+      const paren = text.indexOf("(", i + 2);
+      const quoteBeforeParen = text.indexOf('"', i + 2);
+      if (paren === i + 2 || (paren > i + 2 && (quoteBeforeParen < 0 || quoteBeforeParen > paren))) {
+        const delim = text.slice(i + 2, paren);
+        const close = text.indexOf(")" + delim + '"', paren + 1);
+        const end = close < 0 ? text.length : close + delim.length + 2;
+        add(i, end, false);
+        i = end;
+        continue;
+      }
+    }
+    if (c === "`") {
+      const close = text.indexOf("`", i + 1);
+      const end = close < 0 ? text.length : close + 1;
+      add(i, end, false);
+      i = end;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      // A Rust lifetime is not a character literal.
+      if (c === "'" && !/'(?:\\.|[^\\'\n])'/.test(text.slice(i, i + 4))) {
+        code += c;
+        paths += c;
+        i++;
+        continue;
+      }
+      let j = i + 1;
+      while (j < text.length) {
+        if (text[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (text[j] === c) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      add(i, j, false);
+      i = j;
+      continue;
+    }
+    code += c;
+    paths += c;
+    i++;
+  }
+  // A line whose first non-space character is `*` is a block-comment continuation in most of the
+  // languages scanned here (and a doc bullet in the rest), never a statement to run.
+  const codeLines = code.split("\n");
+  const pathLines = paths.split("\n");
+  for (let n = 0; n < codeLines.length; n++) {
+    if (!/^\s*\*/.test(codeLines[n])) continue;
+    codeLines[n] = " ".repeat(codeLines[n].length);
+    pathLines[n] = " ".repeat((pathLines[n] ?? "").length);
+  }
+  return { code: codeLines.join("\n"), paths: pathLines.join("\n") };
+}
+
+function matchingTextBrace(code: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < code.length; i++) {
+    if (code[i] === "{") depth++;
+    else if (code[i] === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return code.length - 1;
+}
+
+// #[cfg(test)] modules and #[test] functions do not run in the shipped program. Their deletes are
+// test fixtures, not something the file does when it runs. An attribute on a field or an enum
+// variant has no block: mask just that line.
+const TEST_ITEM_WORDS = new Set(["mod", "fn", "impl", "trait", "struct", "enum", "union", "extern", "unsafe", "const", "static", "type", "use", "macro_rules", "macro"]);
+function skipTextAttributes(code: string, at: number): number {
+  let i = at;
+  while (i < code.length && /\s/.test(code[i])) i++;
+  while (code[i] === "#" && code[i + 1] === "[") {
+    let depth = 0;
+    let j = i + 1;
+    for (; j < code.length; j++) {
+      if (code[j] === "[") depth++;
+      else if (code[j] === "]") {
+        depth--;
+        if (depth === 0) {
+          j++;
+          break;
+        }
+      }
+    }
+    i = j;
+    while (i < code.length && /\s/.test(code[i])) i++;
+  }
+  return i;
+}
+function maskTextTestBlocks(mask: { code: string; paths: string }): void {
+  const mark = (start: number, end: number) => {
+    mask.code = blankRange(mask.code, start, end);
+    mask.paths = blankRange(mask.paths, start, end);
+  };
+  const maskAnnotated = (re: RegExp) => {
+    let guard = 0;
+    for (const m of mask.code.matchAll(re)) {
+      if (guard++ > 200) break;
+      const start = m.index ?? 0;
+      // The iterator walks the string as it was before the first mark; skip an annotation that is
+      // already inside a masked block.
+      if (!mask.code.slice(start, start + m[0].length).replace(/\s/g, "")) continue;
+      const at = skipTextAttributes(mask.code, start + m[0].length);
+      const word = (mask.code.slice(at).match(/^(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?([A-Za-z_][\w]*)/) || [])[1] || "";
+      if (!TEST_ITEM_WORDS.has(word)) {
+        const nl = mask.code.indexOf("\n", at);
+        mark(start, nl < 0 ? mask.code.length : nl);
+        continue;
+      }
+      const open = mask.code.indexOf("{", at);
+      const semi = mask.code.indexOf(";", at);
+      if (open < 0 || (semi >= 0 && semi < open)) {
+        const nl = mask.code.indexOf("\n", at);
+        mark(start, nl < 0 ? mask.code.length : nl);
+      } else {
+        mark(start, matchingTextBrace(mask.code, open) + 1);
+      }
+    }
+  };
+  maskAnnotated(/#\[\s*cfg\s*\([^)]*\btest\b[^)]*\)\s*\]/g);
+  maskAnnotated(/#\[\s*(?:tokio::)?test\s*\]/g);
+}
+
+function bracketDelta(line: string): number {
+  let depth = 0;
+  for (const c of line) {
+    if (c === "(" || c === "[") depth++;
+    else if (c === ")" || c === "]") depth--;
+  }
+  return depth;
+}
+
+// One statement per group: a line, plus the continuation lines of a call or a method chain. Braces
+// are not followed, so a whole function body never becomes one statement.
+function destructiveStatements(mask: { code: string; paths: string }): { code: string; paths: string }[] {
+  const codeLines = mask.code.split("\n");
+  const pathLines = mask.paths.split("\n");
+  const out: { code: string; paths: string }[] = [];
+  let code = "";
+  let paths = "";
+  let depth = 0;
+  for (let i = 0; i < codeLines.length; i++) {
+    const line = codeLines[i];
+    code += (code ? "\n" : "") + line;
+    paths += (paths ? "\n" : "") + (pathLines[i] ?? "");
+    depth = Math.max(0, depth + bracketDelta(line));
+    const trimmed = line.trim();
+    const next = (codeLines[i + 1] ?? "").trim();
+    const continues = depth > 0 || /[\\,+\-*/%&|<>]$/.test(trimmed) || /^(?:\.[A-Za-z_$]|\?\.)/.test(next);
+    if (!continues) {
+      if (code.trim()) out.push({ code, paths });
+      code = "";
+      paths = "";
+    }
+  }
+  if (code.trim()) out.push({ code, paths });
+  return out;
+}
+
+// Strip the text that only looks like a path: XML namespace/schema URLs, tags and their attributes,
+// documentation URLs, and URL query strings. What remains is a path the code could act on.
+function stripTextNoiseForOutside(text: string): string {
+  let s = text;
+  s = s.replace(/\bxmlns(?::[\w.-]+)?\s*=\s*("[^"]*"|'[^']*')/gi, " ");
+  s = s.replace(/<\?xml[^>]*\?>/gi, " ");
+  s = s.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, " "));
+  s = s.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, (m) => m.replace(/[^\n]/g, " "));
+  s = s.replace(/<\/?[A-Za-z][^>\n]*>/g, " ");
+  s = s.replace(/\b(?:https?|ftps?|wss?|mqtts?|amqps?|grpcs?|ssh|sftp):\/\/[^\s"'`<>)\]}]+/gi, " ");
+  return s;
+}
+
+const POSIX_TOP = new Set(["etc", "usr", "var", "home", "root", "opt", "bin", "sbin", "lib", "lib64", "srv", "mnt", "media", "proc", "sys", "dev", "tmp", "private", "volumes"]);
+const MAC_TOP = new Set(["Users", "Library", "Applications", "System"]);
+function textOutsideRef(state: State, text: string): boolean {
+  const s = stripTextNoiseForOutside(text);
+  if (/\$HOME|\$\{HOME\}|%USERPROFILE%|%HOMEDRIVE%|~[\\/]|\benv::var(?:_os)?\(\s*["']HOME["']|\benv::home_dir|\bos\.UserHomeDir|\bos\.homedir\(\)|\b(?:dirs|home)::home_dir|\bgetenv\(\s*["']HOME["']|\$env:USERPROFILE\b/i.test(s)) return true;
+  for (const m of s.matchAll(/\b[A-Za-z]:[\\/][^\s"'`<>),;|\]]*/g)) {
+    const raw = m[0].replace(/[.!?]+$/, "");
+    if (!raw || isPlaceholderPath(raw)) continue;
+    const abs = normAbs(raw);
+    if (!insideProject(state, abs)) return true;
+  }
+  for (const m of s.matchAll(/(?:^|[\s"'(=,:;\[])((?:\/(?!\/|\*))[^\s"'`<>),;|\]]*)/g)) {
+    const raw = m[1];
+    if (!raw || raw.length < 2 || isPlaceholderPath(raw) || isDevNull(raw)) continue;
+    const parts = raw.split("/").filter(Boolean);
+    // A single segment such as `/health` is an API route, not an outside path, unless it names a
+    // top-level system directory. `/v1/...`, `/users/...` and the other common route prefixes
+    // stay routes.
+    const top = parts[0] ?? "";
+    if (parts.length === 1 && !POSIX_TOP.has(top.toLowerCase()) && !MAC_TOP.has(top)) continue;
+    if (/^\/users\//.test(raw)) continue;
+    if (/^\/(?:api|v\d+(?:beta\d*)?|graphql|chat|completions|messages|responses|models)(?:\/|$)/i.test(raw)) continue;
+    // Office and package part names are XML payload, not places on this machine.
+    if (/^\/(?:word|xl|ppt|docProps|_rels|customXml|theme)\//i.test(raw)) continue;
+    const abs = normAbs(raw);
+    if (!insideProject(state, abs)) return true;
+  }
+  for (const m of s.matchAll(/(?:^|[\s"'(=,:;\[])((?:\.\.[\\/])+[^\s"'`<>),;|\]]*)/g)) {
+    const raw = m[1];
+    if (!raw || isPlaceholderPath(raw)) continue;
+    const abs = joinAbs(state.cwd, raw);
+    if (!insideProject(state, abs)) return true;
+  }
+  return false;
 }
 
 function isLoopbackUrl(u: string): boolean {
   const m = String(u).match(/^[a-z][a-z0-9+.-]*:\/\/(?:[^@/]*@)?(\[[^\]]*\]|[^/?#:]*)/i);
   const host = (m ? m[1] : "").replace(/^\[|\]$/g, "");
   return !!host && isLoopbackHost(host);
+}
+
+function tokenAt(text: string, index: number): string {
+  const delimiter = /[\s"',;()<>{}|&=\[\]]/;
+  let start = index;
+  while (start > 0 && !delimiter.test(text[start - 1])) start--;
+  let end = index;
+  while (end < text.length && !delimiter.test(text[end])) end++;
+  return text.slice(start, end);
 }
 
 function scanTextSecrets(state: State, text: string): void {
@@ -4312,10 +4616,18 @@ function scanTextSecrets(state: State, text: string): void {
   }
   // The common forms a config file names, even when they are relative to another tool's home.
   for (const re of TEXT_SECRET_FORMS) {
-    const m = text.match(re);
-    if (!m) continue;
-    const seen = m[0].trim().replace(/^[^A-Za-z0-9_.~%$\\/-]+/, "");
-    addCredential(state, expandHomeRefs(seen, state.home));
+    const all = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g");
+    let m: RegExpExecArray | null;
+    while ((m = all.exec(text))) {
+      // `C:/Users/you/.../credentials.json` in a UI example is not the reader's credential file.
+      if (isPlaceholderPath(tokenAt(text, m.index))) {
+        all.lastIndex = m.index + Math.max(1, m[0].length);
+        continue;
+      }
+      const seen = m[0].trim().replace(/^[^A-Za-z0-9_.~%$\\/-]+/, "");
+      addCredential(state, expandHomeRefs(seen, state.home));
+      break;
+    }
   }
 }
 
@@ -4343,9 +4655,10 @@ function scanTextNetwork(state: State, text: string): void {
 }
 
 /** Static analysis of text in a language this module does not parse: a Rust, Go, Makefile, CMake,
- * TOML or YAML file, or a package.json. Comments stay. `danger` when the text names a credential
- * and a non-loopback destination, or downloads and pipes code into a shell; `review` for either
- * half alone; `local` otherwise. The hash covers the text. */
+ * TOML or YAML file, or a package.json. Text stays for the network and credential scans. `danger`
+ * when the text names a credential and a non-loopback destination, downloads and pipes code into a
+ * shell, or deletes/overwrites outside the project; `review` for either half alone; `local`
+ * otherwise. The hash covers the text. */
 export function analyzeText(text: string, opts: AnalyzeOptions): EffectReport {
   const o = normalizeOptions(opts);
   const state = newState(o, "unknown", "<text>", o.cwd, 0);
@@ -4362,9 +4675,32 @@ export function analyzeText(text: string, opts: AnalyzeOptions): EffectReport {
   if (TEXT_DOWNLOAD_PIPE.test(text.replace(/\\\r?\n/g, " "))) {
     state.obfuscated.add("downloaded code is piped to a shell");
   }
-  // A destructive command that names a home or an outside path deletes more than this project.
-  const destructive = TEXT_DESTRUCTIVE.test(text);
-  if (destructive && textOutsideRef(text)) {
+  // A destructive call deletes more than this project only when that same statement names a real
+  // outside path. A schema URL, an XML part name, a comment, a test fixture or a placeholder path
+  // elsewhere in the file is not evidence: a Rust docx writer that emits
+  // `xmlns="http://schemas.openxmlformats.org/..."` and later calls remove_file is not an installer
+  // wiping a home directory.
+  // A destructive call anywhere in code (test bodies included) is worth review, but only a call
+  // outside a test block can pair with an outside path and become danger. The quick raw test skips
+  // the statement scan for ordinary text that names no destructive word at all.
+  let destructive = false;
+  let deletesOutside = false;
+  if (TEXT_DESTRUCTIVE.test(text) || TEXT_SHELL_WRAPPER.test(text)) {
+    const masked = maskTextForDestructive(text);
+    destructive = TEXT_DESTRUCTIVE.test(masked.code) || (TEXT_SHELL_WRAPPER.test(masked.code) && TEXT_RM.test(masked.paths));
+    if (destructive) {
+      maskTextTestBlocks(masked);
+      for (const statement of destructiveStatements(masked)) {
+        const destructiveCall = TEXT_DESTRUCTIVE.test(statement.code) || (TEXT_SHELL_WRAPPER.test(statement.code) && TEXT_RM.test(statement.paths));
+        if (!destructiveCall) continue;
+        if (textOutsideRef(state, statement.paths)) {
+          deletesOutside = true;
+          break;
+        }
+      }
+    }
+  }
+  if (deletesOutside) {
     state.dangerFile = true;
     state.notes.push("deletes or overwrites outside the project");
   }
@@ -4379,8 +4715,9 @@ export function analyzeText(text: string, opts: AnalyzeOptions): EffectReport {
 // ---------------------------------------------------------------------------
 // What a session's changed files would do if they ran. Code languages are analysed as code, with
 // imports left alone (only the changed file is the session's doing); text files go through
-// analyzeText; a package.json has its scripts read as shell. Oversize and binary files are
-// skipped without claiming the report is incomplete.
+// analyzeText; a package.json is read as metadata, with only the scripts a command names read as
+// shell (and a subdirectory package's install lifecycle, which installing it runs). Oversize and
+// binary files are skipped without claiming the report is incomplete.
 
 const TEXT_FILE_EXTENSIONS = new Set([
   "mk", "cmake", "toml", "cfg", "ini", "rs", "go", "yml", "yaml",
@@ -4416,12 +4753,23 @@ function displayRel(cwd: string, abs: string): string {
   return s;
 }
 
+function packageScriptFilter(opts: AnalyzeOptions, only?: string[]): Set<string> | null {
+  const single = opts?.script;
+  const raw = only ?? opts?.scripts ?? (single ? [single] : undefined);
+  if (!raw) return null;
+  const names = new Set<string>();
+  for (const name of Array.isArray(raw) ? raw : [raw]) if (typeof name === "string" && name.trim()) names.add(name.trim());
+  return names.size ? names : null;
+}
+
 /** Static analysis of changed files, picked by extension and name: code languages as code without
- * following imports, package.json scripts as shell plus the text, and Makefile, CMake, meson,
- * TOML, INI, Rust, Go, YAML, Dockerfile, build.gradle and pom.xml as text. Each finding names the
- * file it came from. */
-export function changedFileReport(paths: string[], opts: AnalyzeOptions): EffectReport {
+ * following imports, a package.json as metadata with only the named scripts read as shell, and
+ * Makefile, CMake, meson, TOML, INI, Rust, Go, YAML, Dockerfile, build.gradle and pom.xml as text.
+ * Each finding names the file it came from. Pass the package.json script names a command will run
+ * (as opts.scripts, opts.script or the third argument) to read those scripts. */
+export function changedFileReport(paths: string[], opts: AnalyzeOptions, onlyScripts?: string[]): EffectReport {
   const o = normalizeOptions(opts);
+  const scriptFilter = packageScriptFilter(opts, onlyScripts);
   const parts: { file: string; report: EffectReport }[] = [];
   let incomplete = false;
   for (const spec of paths || []) {
@@ -4455,18 +4803,48 @@ export function changedFileReport(paths: string[], opts: AnalyzeOptions): Effect
       parts.push({ file, report: analyzeFilesInner([candidate], o, false) });
       continue;
     }
-    parts.push({ file, report: analyzeText(text, o) });
-    if (kind !== "package") continue;
-    let scripts: Record<string, unknown> = {};
+    if (kind !== "package") {
+      parts.push({ file, report: analyzeText(text, o) });
+      continue;
+    }
+    let parsed: Record<string, unknown> | undefined;
     try {
-      const parsed = JSON.parse(text);
-      const entry = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>).scripts : undefined;
-      if (entry && typeof entry === "object") scripts = entry as Record<string, unknown>;
+      const value = JSON.parse(text);
+      if (value && typeof value === "object" && !Array.isArray(value)) parsed = value as Record<string, unknown>;
     } catch {
       incomplete = true; // a package.json that does not parse cannot be followed
     }
-    for (const value of Object.values(scripts)) {
-      if (typeof value !== "string" || !value.trim()) continue;
+    let scripts: Record<string, unknown> = {};
+    const entry = parsed?.scripts;
+    if (entry && typeof entry === "object") scripts = entry as Record<string, unknown>;
+    // The package.json in the working directory is the manifest of the command that is running.
+    // Its script bodies run only when that command names them, so without a name, leave every
+    // script out: `npm run typecheck` must not inherit the deploy or vite script's effects.
+    const candidateDir = ciKey(dirName(candidate));
+    const cwdKey = ciKey(o.cwd);
+    const rootManifest = candidateDir === cwdKey || cwdKey.startsWith(candidateDir + "/");
+    const metadata: Record<string, unknown> = { ...(parsed ?? {}) };
+    delete metadata.scripts;
+    const metadataReport = analyzeText(JSON.stringify(metadata, null, 2), o);
+    if (!scriptFilter) {
+      // Without a named script, the working directory's manifest runs nothing by itself. A
+      // package.json in a subdirectory is a package an install command can run, so its install
+      // lifecycle is read; its deploy and vite scripts still do not leak into this command.
+      const installNames = new Set(["preinstall", "install", "postinstall", "prepare"]);
+      const install = rootManifest
+        ? []
+        : Object.entries(scripts).filter(([name, value]) => installNames.has(name) && typeof value === "string" && value.trim());
+      if (Object.keys(scripts).length) {
+        metadataReport.notes.push(rootManifest ? "package.json scripts are read only when a command names them" : "package.json install scripts are read; other scripts are not selected");
+        metadataReport.facts = buildFacts(metadataReport);
+      }
+      parts.push({ file, report: metadataReport });
+      for (const [, value] of install) parts.push({ file, report: analyzeCode(value as string, "bash", o) });
+      continue;
+    }
+    parts.push({ file, report: metadataReport });
+    for (const [name, value] of Object.entries(scripts)) {
+      if (!scriptFilter.has(name) || typeof value !== "string" || !value.trim()) continue;
       parts.push({ file, report: analyzeCode(value, "bash", o) });
     }
   }
