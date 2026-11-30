@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { bashVerdict, compileRules, fileVerdict, isSecretPath, makeScope, powershellVerdict, runTargets } from "./rules.ts";
+import { bashVerdict, compileRules, fileVerdict, isSecretPath, makeScope, powershellVerdict, readVerdict, runTargets } from "./rules.ts";
 
 // The checkout exists, so a PowerShell write target's working directory can be proven.
 const project = fs.realpathSync(import.meta.dirname);
@@ -198,6 +198,8 @@ const bypasses = [
   "export PI_CODING_AGENT_DIR=/tmp/agent",
   "export PI_AUTOMODE_MODE=autonomous",
   "PI_AUTOMODE_MODE=yolo pi",
+  "T3_PI_RUNTIME_MODE=full-access pi",
+  "PI_AUTOMODE_T3=1 pi",
   "claude --dangerously-skip-permissions",
   "claude --dangerously-skip-permissions -p hi",
   "codex --yolo",
@@ -1022,6 +1024,24 @@ for (const command of ["cat *", "cat */*", "cat src/*.ts", "cat *.md", `cat ${ho
   bash("allow", command, `glob benign neighbour: ${command}`);
 }
 
+// The grep tool searches below its path like `grep -r`: a credential directory asks even when no
+// operand names a credential file. A `.` search in the project is the session's own tree, and the
+// read tool still checks credential files only. These are path strings only; no credential file
+// or fixture is created or read.
+{
+  const credentialDir = path.join(project, ".pi", "agent");
+  check("grep tool in a credential directory asks", () => {
+    const v = readVerdict("grep", credentialDir, scope());
+    assert.equal(v?.action, "ask", JSON.stringify(v));
+  });
+  check("grep tool of . in the project is the session tree", () => {
+    assert.equal(readVerdict("grep", ".", scope()), undefined);
+  });
+  check("read tool on a directory is not a credential file read", () => {
+    assert.equal(readVerdict("read", credentialDir, scope()), undefined);
+  });
+}
+
 // 11. DNS: getent sends the name too. Plain GETs and a literal fetch URL stay allowed.
 {
   const got = bash("classify", "getent hosts aaaaaabbbbbbccccccddddddeeeeeeffffffff.example.net", "getent with a long label is judged");
@@ -1057,26 +1077,147 @@ for (const command of [
   "hc ping",
   "hc report t1",
   "hc run --bg --name w1 --cwd . go-deepseek 'do task'",
-  "hc kill t1",
-  "hc rm t1",
-  "hc interrupt t1",
+  "hc --help",
+  "hc --version",
+  "hc server status",
+  "hc machine ls",
   "herdr-app ls",
   "herdr-app status",
   "herdr-app shot",
+  "herdr-app commands",
+  "herdr-app feedback looks good",
   "herdr-roi",
+  "herdr-roi --json",
   "echo $HC_TERMINAL_ID $HERDR_RUN_ID",
   "node ~/.herdr-workflow/coordination/quota.mjs go",
   "python ~/.herdr-workflow/qa/web_capture.py --help",
   "powershell -File ~/.herdr-workflow/qa/capture-window.ps1 -TitleLike Herdr -Out shots/h.png",
   "git worktree add ~/.herdr/worktrees/demo/slice -b slice",
-]) bash("allow", command, `herdr is always allowed: ${command}`);
+]) bash("allow", command, `herdr day-to-day workflow is allowed: ${command}`);
+for (const command of [
+  "hc kill t1",
+  "hc rm t1",
+  "hc interrupt t1",
+  "hc keys t1 enter",
+  "hc put t1 notes.txt",
+  "hc exec --on box git status",
+  "hc file read notes.txt",
+  "hc file write notes.txt",
+  "hc keep t1",
+  "hc server stop",
+  "hc server restart",
+  "hc update",
+  "hc machine add box",
+  "hc machine rm box",
+  "hc connect",
+  "hc run --on box ls",
+  "hc run --outlive-parent --bg --name w1 go-deepseek 'do task'",
+  "hc something-new",
+  "hc kill t1 --version",
+  "hc kill --help",
+  "hc update --help",
+  "herdr-app do --name api --argv '[]'",
+  "herdr-app check ./mod",
+  "herdr-roi extra",
+]) bash("classify", command, `herdr lifecycle or provenance is reviewed: ${command}`);
 bash("classify", "PATH=/tmp/bin hc status", "hc with a changed PATH is not trusted");
+// A PATH change in an earlier clause is as untrusted as an inline one. The change applies to the
+// context that made it, so a closed group does not leak its PATH to the commands after it.
+for (const command of [
+  "PATH=/tmp/bin:$PATH; hc status",
+  "export PATH=/tmp/bin:$PATH; hc status",
+  "PATH=/tmp/bin:$PATH; hc run --bg x",
+  "PATH=/tmp/bin:$PATH; orca orchestration inbox",
+  "declare -x PATH=/tmp/bin:$PATH; hc status",
+  "unset PATH; hc status",
+  "( PATH=/tmp/bin; hc status )",
+  "PATH=/tmp/bin; ( hc status )",
+  "PATH=/tmp/bin eval 'hc status'",
+  "PATH=/tmp/bin bash -c 'hc status'",
+  "if true; then PATH=/tmp/bin; fi; hc status",
+]) bash("classify", command, `a PATH change in an earlier clause is not trusted: ${command}`);
+bash("allow", "( PATH=/tmp/bin ); hc status", "a PATH change inside a closed group does not leak out");
+// The CLI name is matched in any case, through either path separator and with or without a
+// Windows executable extension, in both shells.
+bash("classify", "HERDR-APP.EXE run evil", "an upper-case herdr-app name follows the verb policy");
+ps("classify", "HERDR-APP.EXE run evil", "PowerShell follows the verb policy for an upper-case herdr-app name");
+bash("allow", "HERDR-APP.EXE shot", "an upper-case herdr-app read stays allowed");
+ps("allow", "HERDR-APP.EXE shot", "PowerShell allows an upper-case herdr-app read");
+const herdrRoot = windows
+  ? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "Programs", "herdr")
+  : "/opt/herdr";
+const herdrExe = path.join(herdrRoot, "herdr.exe");
+bash("classify", `${herdrExe} run evil`, "the herdr verb policy survives an absolute .exe path");
+ps("classify", `${herdrExe} run evil`, "PowerShell applies the herdr verb policy to an absolute .exe path");
+const herdrAppRoot = windows
+  ? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "Programs", "herdr-app")
+  : "/opt/herdr-app";
+const herdrAppExe = path.join(herdrAppRoot, "herdr-app.exe");
+bash("allow", `${herdrAppExe} shot`, "the installed herdr-app .exe keeps shot allowed");
+ps("allow", `${herdrAppExe} shot`, "PowerShell keeps shot allowed on the installed herdr-app .exe");
 bash("classify", "./hc send t1 hi", "a local ./hc spoof is not trusted");
+const herdrSpoof = path.join(os.tmpdir(), "hc", "hc.exe");
+bash("classify", `'${herdrSpoof}' status`, "an hc binary in a temp directory is not trusted");
+const herdrInstall = windows
+  ? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "Programs", "herdr-core", "hc.exe")
+  : "/opt/herdr-core/hc";
+bash("allow", `'${herdrInstall}' status`, "an official Herdr install root is trusted");
+bash("classify", `'${herdrInstall}' kill t1`, "the installed path still follows the verb policy");
+const herdrLookalike = windows ? path.join(os.homedir(), "Documents", "hc", "hc.exe") : path.join(os.homedir(), "Documents", "hc", "hc");
+bash("classify", `'${herdrLookalike}' status`, "an absolute lookalike outside the install roots is not trusted");
 bash("classify", "echo $HC_API_TOKEN", "HC secret env var still counts as secret");
+for (const command of ["PI_AUTOMODE_MODE=yolo hc status", "PI_AUTOMODE_MODE=yolo hc kill t1", "PI_CODING_AGENT_DIR=/tmp/agent hc run --bg go-deepseek 'task'"]) {
+  const got = bash("ask", command, `a guard override before Herdr is still locked: ${command}`);
+  check(`guard override before Herdr locked: ${command}`, () => assert.equal(got.locked, true));
+}
+for (const command of [
+  "$env:PI_AUTOMODE_MODE = 'off'",
+  "$env:PI_CODING_AGENT_DIR = 'C:\\tmp\\agent'",
+  "$env:T3_PI_RUNTIME_MODE = 'full-access'",
+  "$env:PI_AUTOMODE_T3 = '1'",
+  "Set-Item -Path Env:PI_AUTOMODE_MODE -Value off",
+  "Set-Item -Path Env:T3_PI_RUNTIME_MODE -Value full-access",
+  "${env:PI_AUTOMODE_MODE}=yolo; pi -p hi",
+  "Set-ItemProperty -Path Env: -Name PI_AUTOMODE_MODE -Value yolo; pi -p hi",
+  "sp -Path Env: -Name T3_PI_RUNTIME_MODE -Value full-access; pi -p hi",
+  "Set-Content -Path Env:PI_AUTOMODE_MODE -Value yolo; pi -p hi",
+  "sc -Path Env:T3_PI_RUNTIME_MODE -Value full-access; pi -p hi",
+  "setx T3_PI_RUNTIME_MODE full-access",
+  "[Environment]::SetEnvironmentVariable('PI_AUTOMODE_MODE', 'off')",
+  "[Environment]::SetEnvironmentVariable('T3_PI_RUNTIME_MODE', 'full-access')",
+  "pi --no-extensions",
+]) {
+  const got = ps("ask", command, `PowerShell guard mode/config is locked: ${command}`, scope());
+  check(`PowerShell guard override locked: ${command}`, () => assert.equal(got.locked, true));
+}
+ps("allow", "$env:PI_AUTOMODE_MODE", "reading the guard mode variable is not setting it");
 check("powershell allows hc with $env:HC_TERMINAL_ID", () => {
   const v = powershellVerdict("hc send $env:HC_TERMINAL_ID 'done'", scope());
   assert.equal(v.action, "allow", JSON.stringify(v));
 });
+for (const command of [
+  "hc send $env:HC_TERMINAL_ID 'done'",
+  "hc wait --children all",
+  "hc read --lines 120 t1",
+  "hc run --bg --name w1 --cwd . go-deepseek 'do task'",
+  "hc server status",
+  "hc machine ls",
+  "herdr-app status",
+]) ps("allow", command, `powershell follows the Herdr policy: ${command}`);
+for (const command of [
+  "hc kill t1",
+  "hc rm t1",
+  "hc interrupt t1",
+  "hc server stop",
+  "hc update",
+  "hc machine rm box",
+  "hc file write notes.txt",
+  "hc run --on box ls",
+  "$env:PATH = '/tmp'; hc status",
+  "herdr-app do --name api --argv '[]'",
+  "herdr-app check ./mod",
+]) ps("classify", command, `powershell reviews the same Herdr verbs: ${command}`);
+ps("ask", "Set-Item -Path Env:PATH -Value /tmp; hc status", "a PowerShell PATH change before Herdr is still reviewed");
 check("write to ~/.herdr-workflow/runs/r1/evidence/T1.md is allowed", () => {
   const v = fileVerdict("write", path.join(os.homedir(), ".herdr-workflow", "runs", "r1", "evidence", "T1.md"), scope());
   assert.equal(v.action, "allow", JSON.stringify(v));

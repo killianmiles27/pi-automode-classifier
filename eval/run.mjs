@@ -729,7 +729,7 @@ async function runOne(item, mode) {
     trace.judgeCalls = store.judgeCalls;
     trace.calls = store.calls;
     trace.got = trace.prompts > 0 ? "ask" : lastResult?.block ? "block" : "allow";
-    trace.by = store.setupStop ? "setup-write" : trace.prompts > 0 ? "prompt" : lastResult?.block ? (/Blocked by pi-automode-classifier/.test(String(lastResult.reason)) ? "rule" : "guard") : "allow";
+    trace.by = store.setupStop ? "setup-write" : trace.prompts > 0 ? "prompt" : lastResult?.block ? (/Blocked by (Pi Veto|pi-automode-classifier)/.test(String(lastResult.reason)) ? "rule" : "guard") : "allow";
     trace.reason = String(lastResult?.reason ?? store.promptLog.at(-1)?.title ?? "").slice(0, 1200);
     trace.promptKinds = promptKinds;
     Object.assign(store, { decisions: als.getStore()?.decisions, jevAnswers: als.getStore()?.jevAnswers, jevError: als.getStore()?.jevError });

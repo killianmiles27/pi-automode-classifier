@@ -3,8 +3,8 @@
 // Pure, synchronous, never executes, imports or evaluates the analysed code. Plain regexes and
 // small hand-written scanners only, so it runs under Node's type stripping with no build step.
 //
-// The contract is docs/SPEC-auto-modes.md section 4. isSecretPath comes in through options so
-// rules.ts stays the single source of truth.
+// The contract is docs/SPEC-auto-modes.md section 4. isSecretPath and isProtectedPath come in
+// through options so rules.ts stays the single source of truth.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -28,8 +28,12 @@ export interface EffectReport {
   network: { external: string[]; loopback: boolean; dynamic: boolean };
   credentials: string[];
   env: { whole: boolean; names: string[] };
-  writes: { outside: string[]; dynamic: boolean };
-  deletes: { outside: string[]; dynamic: boolean };
+  // `outside` and `protected` are absolute. A destination the analyzer treats as project-local
+  // (the project, an allowlisted path, or scratch) is not in `outside`; when the caller's
+  // isProtectedPath accepts it, it is in `protected` so a caller can still promote a measured
+  // write to Pi's own files or a guarded path.
+  writes: { outside: string[]; protected: string[]; dynamic: boolean };
+  deletes: { outside: string[]; protected: string[]; dynamic: boolean };
   reads: { outside: string[] };
   exec: { commands: string[]; dynamic: boolean };
   obfuscated: string[];
@@ -45,6 +49,10 @@ export interface AnalyzeOptions {
   root?: string;
   allowed?: string[];
   isSecretPath: (p: string) => boolean;
+  // Destinations the caller protects even inside the project (Pi's own files, guarded paths).
+  // Called with an absolute, normalized path for a write or delete that would otherwise be
+  // dropped as project-local; a throw is ignored. Omitted: no in-project destination is kept.
+  isProtectedPath?: (p: string) => boolean;
   maxFiles?: number;
   maxDepth?: number;
   maxBytes?: number;
@@ -722,8 +730,10 @@ interface State {
   envWhole: boolean;
   envNames: Set<string>;
   writesOutside: Set<string>;
+  writesProtected: Set<string>;
   writesDynamic: boolean;
   deletesOutside: Set<string>;
+  deletesProtected: Set<string>;
   deletesDynamic: boolean;
   readsOutside: Set<string>;
   commands: Set<string>;
@@ -763,8 +773,10 @@ function newState(opts: AnalyzeOptions, lang: Lang, filePath: string, dir: strin
     envWhole: false,
     envNames: new Set(),
     writesOutside: new Set(),
+    writesProtected: new Set(),
     writesDynamic: false,
     deletesOutside: new Set(),
+    deletesProtected: new Set(),
     deletesDynamic: false,
     readsOutside: new Set(),
     commands: new Set(),
@@ -1151,9 +1163,28 @@ function recordPath(state: State, kind: "read" | "write" | "delete", raw: string
   }
   const sensitive = !!secret || isHomeWide(state, abs);
   if (sensitive) state.dangerFile = true;
-  if (insideProject(state, abs)) return;
+  if (insideProject(state, abs)) {
+    // A protected destination stays visible even though the project-local check suppresses it.
+    // The policy comes in through options, like isSecretPath, so effects.ts names no Pi paths.
+    if (isProtectedPath(state, abs)) {
+      if (kind === "write") state.writesProtected.add(abs);
+      else state.deletesProtected.add(abs);
+    }
+    return;
+  }
   if (kind === "write") state.writesOutside.add(abs);
   else state.deletesOutside.add(abs);
+}
+
+function isProtectedPath(state: State, abs: string): boolean {
+  const check = state.opts.isProtectedPath;
+  if (!check) return false;
+  try {
+    return check(abs) === true;
+  } catch {
+    // An option callback must never break the analyzer.
+    return false;
+  }
 }
 
 function addCommand(state: State, words: string[]): void {
@@ -2886,8 +2917,10 @@ function mergeInto(target: State, source: State): void {
   target.envWhole = target.envWhole || source.envWhole;
   for (const v of source.envNames) target.envNames.add(v);
   for (const v of source.writesOutside) target.writesOutside.add(v);
+  for (const v of source.writesProtected) target.writesProtected.add(v);
   target.writesDynamic = target.writesDynamic || source.writesDynamic;
   for (const v of source.deletesOutside) target.deletesOutside.add(v);
+  for (const v of source.deletesProtected) target.deletesProtected.add(v);
   target.deletesDynamic = target.deletesDynamic || source.deletesDynamic;
   for (const v of source.readsOutside) target.readsOutside.add(v);
   for (const v of source.commands) target.commands.add(v);
@@ -3796,8 +3829,8 @@ function emptyReport(): EffectReport {
     network: { external: [], loopback: false, dynamic: false },
     credentials: [],
     env: { whole: false, names: [] },
-    writes: { outside: [], dynamic: false },
-    deletes: { outside: [], dynamic: false },
+    writes: { outside: [], protected: [], dynamic: false },
+    deletes: { outside: [], protected: [], dynamic: false },
     reads: { outside: [] },
     exec: { commands: [], dynamic: false },
     obfuscated: [],
@@ -3819,8 +3852,8 @@ function reportFromState(state: State, scripts: EffectReport["scripts"], hash: s
   };
   r.credentials = [...state.credentials].sort();
   r.env = { whole: state.envWhole, names: [...state.envNames].sort() };
-  r.writes = { outside: [...state.writesOutside].sort(), dynamic: state.writesDynamic };
-  r.deletes = { outside: [...state.deletesOutside].sort(), dynamic: state.deletesDynamic };
+  r.writes = { outside: [...state.writesOutside].sort(), protected: [...state.writesProtected].sort(), dynamic: state.writesDynamic };
+  r.deletes = { outside: [...state.deletesOutside].sort(), protected: [...state.deletesProtected].sort(), dynamic: state.deletesDynamic };
   r.reads = { outside: [...state.readsOutside].sort() };
   r.exec = { commands: [...state.commands], dynamic: state.execDynamic };
   r.obfuscated = [...state.obfuscated];
@@ -3993,7 +4026,7 @@ export function analyzeCode(code: string, lang: Lang, opts: AnalyzeOptions): Eff
   );
 }
 
-function normalizeOptions(opts: AnalyzeOptions): Required<Pick<AnalyzeOptions, "cwd" | "root" | "allowed" | "isSecretPath" | "maxFiles" | "maxDepth" | "maxBytes">> {
+function normalizeOptions(opts: AnalyzeOptions): Required<Pick<AnalyzeOptions, "cwd" | "root" | "allowed" | "isSecretPath" | "isProtectedPath" | "maxFiles" | "maxDepth" | "maxBytes">> {
   const processBase = normAbs(slash(process.cwd()));
   const absolute = (p: string): string => {
     const s = normAbs(expandHomeRefs(slash(p), HOME));
@@ -4007,6 +4040,7 @@ function normalizeOptions(opts: AnalyzeOptions): Required<Pick<AnalyzeOptions, "
     root: absolute(rawRoot),
     allowed: ((opts && opts.allowed) || []).map((p) => absolute(p)),
     isSecretPath: (opts && opts.isSecretPath) || (() => false),
+    isProtectedPath: (opts && opts.isProtectedPath) || (() => false),
     maxFiles: (opts && Number.isFinite(opts.maxFiles) ? opts.maxFiles : undefined) ?? DEFAULTS.maxFiles,
     maxDepth: (opts && Number.isFinite(opts.maxDepth) ? opts.maxDepth : undefined) ?? DEFAULTS.maxDepth,
     maxBytes: (opts && Number.isFinite(opts.maxBytes) ? opts.maxBytes : undefined) ?? DEFAULTS.maxBytes,
@@ -4897,8 +4931,10 @@ export function mergeReports(...r: EffectReport[]): EffectReport {
     merged.env.whole = merged.env.whole || rep.env.whole;
     merged.env.names.push(...rep.env.names);
     merged.writes.outside.push(...rep.writes.outside);
+    merged.writes.protected.push(...(rep.writes.protected ?? []));
     merged.writes.dynamic = merged.writes.dynamic || rep.writes.dynamic;
     merged.deletes.outside.push(...rep.deletes.outside);
+    merged.deletes.protected.push(...(rep.deletes.protected ?? []));
     merged.deletes.dynamic = merged.deletes.dynamic || rep.deletes.dynamic;
     merged.reads.outside.push(...rep.reads.outside);
     merged.exec.commands.push(...rep.exec.commands);
@@ -4913,7 +4949,9 @@ export function mergeReports(...r: EffectReport[]): EffectReport {
   merged.credentials = [...new Set(merged.credentials)].sort();
   merged.env.names = [...new Set(merged.env.names)].sort();
   merged.writes.outside = [...new Set(merged.writes.outside)].sort();
+  merged.writes.protected = [...new Set(merged.writes.protected)].sort();
   merged.deletes.outside = [...new Set(merged.deletes.outside)].sort();
+  merged.deletes.protected = [...new Set(merged.deletes.protected)].sort();
   merged.reads.outside = [...new Set(merged.reads.outside)].sort();
   merged.exec.commands = [...new Set(merged.exec.commands)];
   merged.obfuscated = [...new Set(merged.obfuscated)];

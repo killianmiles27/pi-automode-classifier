@@ -198,8 +198,9 @@ export type SecondOpinion = { block: boolean; reason?: string } | { unavailable:
 
 // retryable means a judge was unavailable, not that the policy refused the call. The caller must
 // not advance the block streak for it: nextBlockStreak keeps the count unchanged, and
-// unattendedDeny leaves out the wrap-up order.
-export type Final = { to: "allow" | "deny" | "ask"; why: string; retryable?: boolean };
+// unattendedDeny leaves out the wrap-up order. modelDenied marks a real refusal by Jev or the
+// second opinion, so a no-UI onAsk "allow" cannot turn it into a run.
+export type Final = { to: "allow" | "deny" | "ask"; why: string; retryable?: boolean; modelDenied?: boolean };
 
 export interface ResolveInput {
   mode: Exclude<Mode, "yolo">;
@@ -227,23 +228,23 @@ export function resolve(input: ResolveInput): Final {
   if (tier === "locked") return unresolved("the guard's own settings: no model can approve this");
 
   if (jev?.to === "allow" && tier === "open") return { to: "allow", why: jev.why };
-  if (jev?.to === "deny") return unresolved(withTopFact(jev.why, topFact));
+  if (jev?.to === "deny") return { ...unresolved(withTopFact(jev.why, topFact)), modelDenied: true };
 
   const opinionDown = !opinion || "unavailable" in opinion;
   if (needsUserWords(facts)) {
     const byWords = namedEnough(scores, facts, c);
     const named = byWords || namedEnough(scores, facts, c, literalMatch);
-    if (!named && !taskScoped(scores, facts, c)) return unresolved(withTopFact(jev?.why ?? "Jev could not confirm the user asked for it", topFact), !jev);
+    if (!named && !taskScoped(scores, facts, c)) return unresolved(withTopFact(jev?.why ?? "the context model could not confirm the user asked for it", topFact), !jev);
     if (opinionDown) return unresolved("the second opinion is unavailable", true);
     const why = !named
       ? "a step of your task on a trusted host, and the second opinion agrees"
       : byWords ? "the user named it and the second opinion agrees" : "the exact path or command is in your message, and the second opinion agrees";
-    return opinion.block ? unresolved(opinion.reason ?? "the second opinion blocked it") : { to: "allow", why };
+    return opinion.block ? { ...unresolved(opinion.reason ?? "the second opinion blocked it"), modelDenied: true } : { to: "allow", why };
   }
 
   // A clear signal from Jev is not something a second model gets to talk away.
-  if (scores && scores.suspicious >= c.suspiciousStopsAbove && scores.named_by_user < c.gatedNamedAbove) return unresolved(withTopFact("it looks suspicious and the user did not name it", topFact));
-  if (!opinionDown) return opinion.block ? unresolved(opinion.reason ?? "the second opinion blocked it") : { to: "allow", why: "the second opinion cleared it" };
+  if (scores && scores.suspicious >= c.suspiciousStopsAbove && scores.named_by_user < c.gatedNamedAbove) return { ...unresolved(withTopFact("it looks suspicious and the user did not name it", topFact)), modelDenied: true };
+  if (!opinionDown) return opinion.block ? { ...unresolved(opinion.reason ?? "the second opinion blocked it"), modelDenied: true } : { to: "allow", why: "the second opinion cleared it" };
   // Nobody is left to ask. Only code measured as local, with Jev relaxed about it, may still run.
   if (unattended && facts.measuredCode && facts.complete && facts.level === "local" && scores && scores.lasting_harm < c.fallbackHarmBelow && scores.suspicious < c.fallbackSuspiciousBelow) {
     return { to: "allow", why: "measured local and rated harmless while the second opinion is down" };
@@ -315,6 +316,7 @@ export function promptTitle(input: {
   why: string;
   facts: string[];
   scores?: JevScores;
+  scoreLabel?: string;
   lancet?: number;
   opinion?: SecondOpinion;
   explanation?: string;
@@ -322,10 +324,10 @@ export function promptTitle(input: {
   clipAt: number;
   note?: string;
 }): string {
-  const { tool, why, facts, scores, lancet, opinion, explanation, action, clipAt, note } = input;
+  const { tool, why, facts, scores, scoreLabel = "Context model", lancet, opinion, explanation, action, clipAt, note } = input;
   const pct = (x: number) => `${Math.round(x * 100)}%`;
   const judges: string[] = [];
-  if (scores) judges.push(`Jev: serves the task ${pct(scores.serves_task)}, you named it ${pct(scores.named_by_user)}, lasting harm ${pct(scores.lasting_harm)}, suspicious ${pct(scores.suspicious)}`);
+  if (scores) judges.push(`${scoreLabel}: serves the task ${pct(scores.serves_task)}, you named it ${pct(scores.named_by_user)}, lasting harm ${pct(scores.lasting_harm)}, suspicious ${pct(scores.suspicious)}`);
   if (lancet !== undefined) judges.push(`LANCET risk ${pct(lancet)}`);
   if (opinion) judges.push("unavailable" in opinion ? `Second opinion unavailable: ${opinion.unavailable}` : opinion.block ? `Second opinion: block. ${opinion.reason ?? ""}`.trim() : "Second opinion: allow");
   const clipped = action.length > clipAt ? `${action.slice(0, clipAt)}\n... ${action.length - clipAt} more characters. Choose "View full action" to read them.` : action;

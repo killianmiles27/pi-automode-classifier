@@ -165,6 +165,20 @@ t("a clear suspicious signal is not talked away by the second opinion", () => {
   assert.equal(go("autonomous", f("opaque", "local"), s(.2, .03, .2, .8), allow).to, "deny");
   assert.equal(go("safe", f("opaque", "local"), s(.2, .03, .2, .8), allow).to, "ask");
 });
+t("a model refusal is marked so a no-UI allow policy cannot run it", () => {
+  const jevDeny = go("safe", f("opaque"), s(.1, .1, .9, .1), undefined);
+  assert.equal(jevDeny.to, "ask");
+  assert.equal(jevDeny.modelDenied, true);
+  const opinionDeny = go("safe", f("opaque"), s(.5, .3, .5, .1), block);
+  assert.equal(opinionDeny.to, "ask");
+  assert.equal(opinionDeny.modelDenied, true);
+  const suspicious = go("safe", f("opaque", "local"), s(.2, .03, .2, .8), allow);
+  assert.equal(suspicious.to, "ask");
+  assert.equal(suspicious.modelDenied, true);
+  const unavailable = go("safe", f("opaque"), s(.5, .3, .5, .1), down);
+  assert.equal(unavailable.to, "ask");
+  assert.equal(unavailable.modelDenied, undefined);
+});
 t("a literal path in the user's message clears the outward named bar, and the second opinion still decides", () => {
   const out = f("outward", "local");
   const sc = s(.47, .41, .12, .08); // 0.41 against the 0.45 named bar

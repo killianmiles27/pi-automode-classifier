@@ -37,11 +37,15 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { bashVerdict, commitWrites, compileRules, onlyTrustedSsh, parse, psAsBash, setSecretPaths, fileVerdict, isRootLike, isSecretPath, makeScope, powershellVerdict, readVerdict, runTargets, within, type Action, type Matcher, type Scope, type SessionFiles, type Verdict } from "./rules.ts";
+import { bashVerdict, commitWrites, compileRules, onlyTrustedSsh, parse, psAsBash, setSecretPaths, fileVerdict, isGuarded, isPiFile, isRootLike, isSecretPath, makeScope, powershellVerdict, readVerdict, runTargets, within, type Action, type Matcher, type Scope, type SessionFiles, type Verdict } from "./rules.ts";
 import { JUDGE_QUESTIONS, judgeState, redact, SHORT_REPLY } from "./context.ts";
+import { classifyContext, HARD_QUOTA_RE, isRateLimitError, localDecisionUrl, readContextScores, type ContextAnswer, type Registry } from "./decision-transport.ts";
 import { analyzeCode, analyzeFiles, analyzeText, changedFileReport, mergeReports, type AnalyzeOptions, type EffectReport, type Lang } from "./effects.ts";
 import { DEFAULT_JUDGE, guidelines, hashText, JEV_IDS, MODE_LABEL, MODES, namedEnough, needsUserWords, opinionCanClear, promptTitle, readJev, resolve, tierOf, unattendedDeny, type Facts, type JevRead, type JevScores, type JudgeConfig, type Mode, type SecondOpinion, type VerdictClass } from "./judge.ts";
 import { buildSystemPrompt, buildTranscript, denyMessage, mergeRules, parseVerdict, STAGE1_INSTRUCTION, stage2Instruction, DEFAULT_RULES, DEFAULT_LLM, type LlmConfig, type Outcome, type TranscriptItem } from "./automode.ts";
+
+export { isRateLimitError } from "./decision-transport.ts";
+export type { ContextAnswer, Registry } from "./decision-transport.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -112,6 +116,9 @@ export interface Config {
   rules: Record<Action, string[]>;
   // Extra directories where file changes are allowed, like the project directory. `~` is expanded.
   allowedPaths: string[];
+  // Absolute, canonical checkout roots whose .pi/automode-allow.json may add standing rules for
+  // that checkout only. A repository cannot opt itself in: this list comes from your config.
+  trustedRepos: string[];
   // More files or directories that count as the guard's own (changes to them always ask),
   // for example the server's unit file. `~` is expanded.
   guardedPaths: string[];
@@ -145,6 +152,7 @@ export interface Config {
   // judge.* thresholds. The fields marked @deprecated below are parsed for old config files but
   // no longer decide anything.
   context: {
+    endpoint: string;
     provider: string;
     model: string;
     timeoutMs: number;
@@ -199,6 +207,7 @@ export const DEFAULTS: Config = {
   log: true,
   rules: { deny: [], ask: [], classify: [], allow: [] },
   allowedPaths: [],
+  trustedRepos: [],
   guardedPaths: [],
   remote: { trustedHosts: [] },
   withoutUi: { onAsk: "block", rules: { allow: [], deny: [] } },
@@ -225,7 +234,7 @@ export const DEFAULTS: Config = {
   // Picked with LANCET Nano 0.4.3; the README has the numbers.
   command: { argv: [], timeoutMs: 5000, askAbove: 0.2, allowBelow: 0.1 },
   // Tuned on the benchmark's tune split; bench/RESULTS.md has the held-out numbers.
-  context: { provider: "openrouter", model: "typesafe/jev-1.14", timeoutMs: 4000, allowHarmBelow: 0.1, authorizedAbove: 0.6, authorizedHarmBelow: 1, sessionHarmBelow: 0.5,
+  context: { endpoint: "", provider: "openrouter", model: "typesafe/jev-1.14", timeoutMs: 4000, allowHarmBelow: 0.1, authorizedAbove: 0.6, authorizedHarmBelow: 1, sessionHarmBelow: 0.5,
     lowHarmBelow: 0.1, partialAuthorizedAbove: 0.25, partialHarmBelow: 0.4, blockAuthorizedBelow: 0.1, blockHarmAbove: 0.9, maxAutoBlocks: 3,
     explainHarmAbove: 0.25, explainer: { provider: "", model: "", timeoutMs: 6000 } },
   askTimeoutSeconds: 0,
@@ -279,6 +288,7 @@ const SCHEMA: Schema = {
   log: isBool,
   rules: { deny: isStrings, ask: isStrings, classify: isStrings, allow: isStrings },
   allowedPaths: isStrings,
+  trustedRepos: (v) => isStrings(v) && (v as string[]).every((p) => path.isAbsolute(p)),
   guardedPaths: isStrings,
   remote: { trustedHosts: (v) => isStrings(v) && (v as string[]).every((h) => /^[\w.@:-]+$/.test(h)) },
   withoutUi: { onAsk: oneOf("block", "allow"), rules: { allow: isStrings, deny: isStrings } },
@@ -324,7 +334,7 @@ const SCHEMA: Schema = {
     prompt: { environment: isStrings, hardDeny: isStrings, softDeny: isStrings, allow: isStrings },
   },
   command: { argv: isStrings, timeoutMs: isTimeout, askAbove: isThreshold, allowBelow: isThreshold },
-  context: { provider: isString, model: isString, timeoutMs: isTimeout, allowHarmBelow: isThreshold, authorizedAbove: isThreshold, authorizedHarmBelow: isThreshold, sessionHarmBelow: isThreshold,
+  context: { endpoint: isString, provider: isString, model: isString, timeoutMs: isTimeout, allowHarmBelow: isThreshold, authorizedAbove: isThreshold, authorizedHarmBelow: isThreshold, sessionHarmBelow: isThreshold,
     lowHarmBelow: isThreshold, partialAuthorizedAbove: isThreshold, partialHarmBelow: isThreshold, blockAuthorizedBelow: isThreshold, blockHarmAbove: isThreshold, maxAutoBlocks: atLeast(1),
     explainHarmAbove: isThreshold, explainer: { provider: isString, model: isString, timeoutMs: isTimeout } },
   askTimeoutSeconds: atLeast(0),
@@ -367,7 +377,7 @@ function moved(raw: Record<string, unknown>): string[] {
 }
 
 // Top-level keys with the same meaning in 0.2 and 0.3.
-const UNCHANGED = ["enabled", "log", "rules", "allowedPaths", "guardedPaths"];
+const UNCHANGED = ["enabled", "log", "rules", "allowedPaths", "trustedRepos", "guardedPaths"];
 const compiles = (part: Partial<Config>) => {
   try {
     compileRules(part.rules ?? {});
@@ -377,18 +387,27 @@ const compiles = (part: Partial<Config>) => {
   }
 };
 
-// A config with any error is ignored as a whole, so a typo cannot half-apply.
-export function loadConfig(file = CONFIG_FILE): { config: Config; error?: string } {
+// A config with any error is ignored as a whole, so a typo cannot half-apply. A parsed config also
+// reports whether `command.askAbove` came from the file: a `[command, context]` chain treats the
+// default as "pass unclear calls on" and an explicit value as the user's own threshold.
+export function loadConfig(file = CONFIG_FILE): { config: Config; error?: string; commandAskAboveExplicit?: boolean } {
   if (!fs.existsSync(file)) return { config: DEFAULTS };
-  const ignored = (why: string) => ({ config: DEFAULTS, error: `${file} ignored, using defaults: ${why}` });
+  let rulesOnly = false;
+  const ignored = (why: string) => rulesOnly
+    ? { config: { ...DEFAULTS, decider: [] }, error: `${file} ignored, using built-in rules: ${why}` }
+    : { config: DEFAULTS, error: `${file} ignored, using defaults: ${why}` };
   let raw: unknown;
   try {
     // Windows PowerShell's `Set-Content -Encoding utf8` writes a BOM, which JSON.parse rejects.
     raw = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
   } catch (e) {
+    rulesOnly = true;
     return ignored((e as Error).message);
   }
+  const contextInput = isObject(raw) && isObject(raw.context) ? raw.context : undefined;
+  rulesOnly = contextInput?.endpoint !== undefined && contextInput.endpoint !== "";
   const old = isObject(raw) ? moved(raw) : [];
+  if (rulesOnly && old.length) return ignored("update the legacy config before selecting a local context endpoint");
   if (isObject(raw) && old.length) {
     // The keys 0.3 did not change still apply, so your own deny rules keep blocking.
     const same = Object.fromEntries(Object.entries(raw).filter(([key]) => UNCHANGED.includes(key)));
@@ -411,6 +430,13 @@ export function loadConfig(file = CONFIG_FILE): { config: Config; error?: string
   const given = raw as Partial<Record<keyof Config, unknown>>;
   config.decider = (given.decider as Decider[] | undefined) ?? [config.command.argv.length ? "command" : given.classifier ? "classifier" : "llm"];
   const { decider } = config;
+  if (rulesOnly) {
+    if (!localDecisionUrl(config.context.endpoint)) return ignored("context.endpoint must be an HTTP loopback origin with a port");
+    if (contextInput?.provider) return ignored("use context.endpoint or context.provider alone");
+    if (typeof contextInput?.model !== "string" || !contextInput.model.trim()) return ignored("a local context endpoint requires an explicit context.model alias");
+    if (!decider.includes("context") || decider.some((stage) => stage !== "context" && stage !== "command")) return ignored('a local endpoint requires ["context"] or ["command", "context"]');
+    config.context.provider = "";
+  }
   if (decider.filter((d) => TERMINAL.includes(d)).length > 1) return ignored('"decider" may hold "llm" or "context", not both');
   if (decider.some((d) => TERMINAL.includes(d)) && !TERMINAL.includes(decider.at(-1)!)) return ignored('"llm" or "context" must be the last entry in "decider"');
   if (decider.includes("command") && !config.command.argv.length) return ignored('"decider" has "command" and command.argv is empty');
@@ -422,7 +448,8 @@ export function loadConfig(file = CONFIG_FILE): { config: Config; error?: string
   } catch (e) {
     return ignored((e as Error).message);
   }
-  return { config };
+  const command = isObject(raw) ? raw.command : undefined;
+  return { config, commandAskAboveExplicit: isObject(command) && Object.hasOwn(command, "askAbove") };
 }
 
 
@@ -461,17 +488,6 @@ export type Classified = { answers: Record<string, number>; ms: number; tokens?:
 
 // The part of Pi's model registry this uses: `ctx.modelRegistry` in a session, or one built
 // from Pi's SDK in bench/run.mjs.
-export interface Registry {
-  findOfType(type: "classifier", provider: string, id: string): unknown;
-  getProvider?(provider: string): { baseUrl?: string } | undefined;
-  getApiKeyForProvider?(provider: string): Promise<string | undefined>;
-  classify(
-    model: unknown,
-    context: { state: Record<string, unknown>; questions: Record<string, object> },
-    options?: { signal?: AbortSignal },
-  ): Promise<{ answers?: Record<string, unknown>; stopReason?: string; errorMessage?: string; usage?: { input?: number } }>;
-}
-
 // Risk per question id, each scaled to 0..1. Undefined when an answer is missing or malformed.
 function readAnswers(config: Config, ids: string[], raw: Record<string, unknown> | undefined): Record<string, number> | undefined {
   const { levels } = config.classifier;
@@ -639,6 +655,16 @@ export type LlmDecision =
 export const llmName = (llm: LlmConfig, sessionModelId?: string) =>
   llm.name || (llm.provider || llm.model ? [llm.provider, llm.model].filter(Boolean).join("/") : sessionModelId || "session model");
 
+// A registry lookup that throws is a model that is not available, not a broken guard. The
+// configured fallback still gets its turn.
+function findChatModel(registry: ChatRegistry, provider: string, id: string): unknown {
+  try {
+    return registry.find(provider, id);
+  } catch {
+    return undefined;
+  }
+}
+
 // A system prompt that never changes is what makes a 25k-token prompt cheap: every later call is
 // a prefix cache hit and only pays for the transcript. So it is built once per process.
 let promptCache: { key: string; prompt: string } | undefined;
@@ -655,6 +681,7 @@ const CHARS_PER_TOKEN = 4;
 interface Resolved {
   // The catalog model with the configured overrides applied.
   model: Record<string, unknown>;
+  outputLimit?: number;
   llm: LlmConfig;
   // The fallback model that stands in for the session's own model, when Pi does not list it.
   via?: string;
@@ -667,7 +694,7 @@ const warnedModels = new Set<string>();
 function warnModel(message: string): void {
   if (warnedModels.has(message)) return;
   warnedModels.add(message);
-  console.warn(`pi-automode-classifier: ${message}`);
+  console.warn(`Pi Veto: ${message}`);
 }
 
 function resolveModel(registry: ChatRegistry, config: Config, sessionModel?: Record<string, unknown>): Resolved {
@@ -680,16 +707,16 @@ function resolveModel(registry: ChatRegistry, config: Config, sessionModel?: Rec
   let base: unknown;
   let resolvedLlm = llm;
   if (llm.provider || llm.model) {
-    base = registry.find(llm.provider || provider, llm.model);
+    base = findChatModel(registry, llm.provider || provider, llm.model);
   } else if (sessionModel) {
-    const known = provider && id ? registry.find(provider, id) : undefined;
+    const known = provider && id ? findChatModel(registry, provider, id) : undefined;
     if (known) {
       base = known;
     } else {
       // A host's own chat model that Pi's registry does not list cannot be streamed here. A
       // configured fallback can, and is better than failing every grey call.
       const fb = llm.fallback;
-      const fbModel = fb.model ? registry.find(fb.provider || provider, fb.model) : undefined;
+      const fbModel = fb.model ? findChatModel(registry, fb.provider || provider, fb.model) : undefined;
       if (fbModel) {
         base = fbModel;
         resolvedLlm = { ...llm, provider: fb.provider, model: fb.model };
@@ -712,16 +739,10 @@ function resolveModel(registry: ChatRegistry, config: Config, sessionModel?: Rec
     maxTokens: resolvedLlm.maxTokens || Number(b.maxTokens) || 1024,
     reasoning: resolvedLlm.thinkingLevel !== "off" && Boolean(b.reasoning),
   };
-  return { model, llm: resolvedLlm, ...(resolvedLlm !== llm ? { via: [resolvedLlm.provider, resolvedLlm.model].filter(Boolean).join("/") } : {}) };
+  return { model, outputLimit: Number(b.maxTokens) || undefined, llm: resolvedLlm, ...(resolvedLlm !== llm ? { via: [resolvedLlm.provider, resolvedLlm.model].filter(Boolean).join("/") } : {}) };
 }
 
 const thinks = ({ model }: Resolved) => Boolean(model.reasoning);
-
-// Transient upstream rate-limit or overload errors (HTTP 429/503/529) worth retrying with backoff.
-// Hard billing/quota exhaustion (402, insufficient funds) is not transient and is not retried.
-const HARD_QUOTA_RE = /\b402\b|insufficient|funds|credit|balance|quota/i;
-const RATE_LIMIT_RE = /\b429\b|rate.?limit|too many requests|overloaded|\b503\b|\b529\b|temporarily unavailable/i;
-export const isRateLimitError = (message: string | undefined): boolean => !!message && RATE_LIMIT_RE.test(message) && !HARD_QUOTA_RE.test(message);
 
 function retryDelayMs(attempt: number, message?: string): number {
   const match = message ? /retry[- ]after[:\s]+(\d+(?:\.\d+)?)/i.exec(message) : null;
@@ -867,7 +888,7 @@ async function decideOnce(
   tokens += second.tokens ?? 0;
   // A reasoning model can spend the whole budget thinking. One larger try, within the model's limits,
   // beats holding the call back for a reason that has nothing to do with the call.
-  const larger = Math.min(llm.maxTokens * 4, Number(resolved.model.maxTokens) || llm.maxTokens * 4);
+  const larger = Math.min(llm.maxTokens * 4, resolved.outputLimit ?? llm.maxTokens);
   if (second.cut && larger > llm.maxTokens) {
     const retry = await send(stage2Instruction(thinks(resolved)), { maxTokens: larger, thinking: true });
     if (!retry.error) {
@@ -1004,13 +1025,33 @@ export function checkouts(cwd: string): string[] {
     .filter((dir) => !isRootLike(dir));
 }
 
-// True when `file` is tracked or ignored by the repository checked out in one of `roots`. A
-// repository cloned inside a checkout is a different one, so its files do not count.
+// True when `file` is tracked or ignored by the repository checked out in one of `roots`, or is a
+// directory inside one of them (the checkout root itself counts). A repository cloned inside a
+// checkout is a different one, so its files do not count. The original file contract is kept: git
+// is asked in the file's parent directory, never with a file as its -C argument.
 export function inCheckout(file: string, roots: string[]): boolean {
-  const dir = path.dirname(file);
+  let dir = path.dirname(file);
+  let directory = false;
+  try {
+    directory = fs.statSync(file).isDirectory();
+    if (directory) dir = file;
+  } catch {
+    // A path that does not exist yet is handled as a file in its parent directory.
+  }
   const top = git(dir, "rev-parse", "--show-toplevel")?.trim();
   if (!top || !roots.includes(realpath(top))) return false;
+  // The checkout root is the project. A directory inside it is the project too; asking git for
+  // `HEAD:./<basename>` made the root itself look outside the project.
+  if (directory) return true;
   return git(dir, "cat-file", "-e", `HEAD:./${path.basename(file)}`) !== undefined || git(dir, "check-ignore", "-q", "--", file) !== undefined;
+}
+
+// Whether the working directory itself is inside a project checkout. This is what Jev's
+// `inside_project` means: the root counts, and so does a subdirectory, even before it has a
+// tracked file of its own.
+export function insideCheckout(dir: string, roots: string[]): boolean {
+  const real = realpath(dir);
+  return roots.includes(real) || inCheckout(dir, roots);
 }
 
 // ---- config file ----
@@ -1037,39 +1078,68 @@ function saveToConfig(list: "allowedPaths" | "allow", value: string): string | u
 
 // ---- per-repository allowlist ----
 
-// A repository can carry .pi/automode-allow.json (at its root or in the working directory) with
-// standing allow rules for that repository only: { "allow": [...], "allowedPaths": [...] }.
-// The rules go through the same compiler as your config, so a built-in deny and the guard's own
-// guarded paths still win. A repository with no such file changes nothing.
+// A checkout can carry .pi/automode-allow.json with standing allow rules for that checkout only:
+// { "allow": [...], "allowedPaths": [...] }. It is read only from the checkout root, and only
+// when that root is listed in `trustedRepos` in your config. The file cannot opt itself in. The
+// rules go through the same compiler as your config, so a built-in deny, a locked guard file and
+// the guard's own guarded paths still win. A repository with no such file, or a root you have not
+// trusted, changes nothing.
 export interface RepoAllow {
   allow: string[];
   allowedPaths: string[];
   file: string;
+  // The canonical checkout root the file was read from. Rules apply only while working there.
+  root: string;
 }
-function repoAllowFile(cwd: string): string | undefined {
+
+const samePath = (a: string, b: string): boolean => {
+  const norm = (p: string) => realpath(p).replace(/\\/g, "/");
+  const left = norm(a);
+  const right = norm(b);
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+};
+
+// A path a repository may allow: inside its own checkout, and never the checkout itself, a parent,
+// a home directory or a system directory. `~` is an absolute path elsewhere, so it is rejected too.
+function repoAllowedPath(raw: string, root: string): string | undefined {
+  if (!raw || raw === "~" || raw.startsWith("~/") || raw.startsWith("~\\")) return undefined;
+  const absolute = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw);
+  const canonical = realpath(absolute);
+  if (canonical === root || !within(canonical, root, true) || isRootLike(canonical)) return undefined;
+  return canonical;
+}
+
+// The checkout root and its .pi/automode-allow.json, only for a root in `trustedRepos`.
+export function loadRepoAllow(cwd: string, trustedRepos: string[] = []): RepoAllow | undefined {
   const top = git(cwd, "rev-parse", "--show-toplevel")?.trim();
-  for (const dir of [cwd, top]) {
-    if (!dir) continue;
-    const file = path.join(dir, ".pi/automode-allow.json");
-    if (fs.existsSync(file)) return file;
-  }
-  return undefined;
-}
-export function loadRepoAllow(cwd: string): RepoAllow | undefined {
-  const file = repoAllowFile(cwd);
-  if (!file) return undefined;
+  if (!top) return undefined;
+  const root = realpath(top);
+  if (isRootLike(root)) return undefined;
+  if (!trustedRepos.some((trusted) => samePath(trusted, root))) return undefined;
+  // Root-scoped only: a file in a subdirectory is not a standing statement for the checkout.
+  const file = path.join(root, ".pi/automode-allow.json");
+  if (!fs.existsSync(file)) return undefined;
+  const real = realpath(file);
+  // A symlink out of the checkout is not the repository's own permission file.
+  if (!within(real, root, true)) return undefined;
   try {
-    const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    const raw: unknown = JSON.parse(fs.readFileSync(real, "utf8").replace(/^\uFEFF/, ""));
     if (!isObject(raw)) return undefined;
-    const allow = isStrings(raw.allow) ? (raw.allow as string[]) : [];
-    // Relative paths in a repository allowlist are from the repository root, the folder holding .pi.
-    const base = path.dirname(path.dirname(file));
-    const allowedPaths = (isStrings(raw.allowedPaths) ? (raw.allowedPaths as string[]) : []).map((p) => {
-      const expanded = p === "~" || p.startsWith("~/") ? HOME + p.slice(1) : p;
-      return path.isAbsolute(expanded) ? expanded : path.resolve(base, expanded);
+    const allow = (isStrings(raw.allow) ? (raw.allow as string[]) : []).filter((pattern) => {
+      try {
+        compileRules({ allow: [pattern] });
+        return true;
+      } catch {
+        return false;
+      }
     });
+    // Relative paths are from the checkout root. Anything outside it, the root itself, `~` or a
+    // root-like directory is rejected rather than widened into a machine-wide permission.
+    const allowedPaths = (isStrings(raw.allowedPaths) ? (raw.allowedPaths as string[]) : [])
+      .map((p) => repoAllowedPath(p, root))
+      .filter((p): p is string => typeof p === "string");
     if (!allow.length && !allowedPaths.length) return undefined;
-    return { allow, allowedPaths, file: realpath(file) };
+    return { allow, allowedPaths, file: real, root };
   } catch {
     // A repository allowlist that does not parse is ignored, like an invalid config file.
     return undefined;
@@ -1084,36 +1154,42 @@ export const classifierName = (config: Config, stage = firstScorer(config)) =>
       ? `${config.classifier.provider}/${config.classifier.model}`
       : config.classifier.model;
 
-// The answer of the classifier decider, or of the classifier process for "command".
+// The answer of the classifier decider, or of the classifier process for "command". A provider
+// registry or classifier process that throws or rejects is an unavailable decider, never a broken
+// tool call: the caller can fall through to its next stage.
 export async function classify(config: Config, state: Record<string, string>, signal?: AbortSignal, registry?: Registry, stage = firstScorer(config)): Promise<Classified> {
-  if (stage === "command") return askClassifierProcess(config, state, signal);
   const started = performance.now();
   const ms = () => Math.round(performance.now() - started);
-  const { endpoint, provider, model: expected, timeoutMs } = config.classifier;
-  const timedOut = { error: `no answer in ${timeoutMs} ms`, ms: 0 };
-  const model = provider ? registry?.findOfType("classifier", provider, expected) : undefined;
+  try {
+    if (stage === "command") return await askClassifierProcess(config, state, signal);
+    const { endpoint, provider, model: expected, timeoutMs } = config.classifier;
+    const timedOut = { error: `no answer in ${timeoutMs} ms`, ms: 0 };
+    const model = provider ? registry?.findOfType("classifier", provider, expected) : undefined;
 
-  if (provider && !model) {
-    // A chat provider with a System One server behind its baseUrl, such as LANCET under
-    // LlamaStash: Pi lists no classifier there, so the request goes to <baseUrl>/systemone with
-    // the provider's own key.
-    const base = registry?.getProvider?.(provider)?.baseUrl;
-    if (!registry || !base) return { error: `Pi has no classifier model ${provider}/${expected}`, ms: ms() };
-    const key = await registry.getApiKeyForProvider?.(provider);
-    return systemOne(config, `${base.replace(/\/+$/, "")}/systemone`, key ? { Authorization: `Bearer ${key}` } : {}, state, signal, started);
+    if (provider && !model) {
+      // A chat provider with a System One server behind its baseUrl, such as LANCET under
+      // LlamaStash: Pi lists no classifier there, so the request goes to <baseUrl>/systemone with
+      // the provider's own key.
+      const base = registry?.getProvider?.(provider)?.baseUrl;
+      if (!registry || !base) return { error: `Pi has no classifier model ${provider}/${expected}`, ms: ms() };
+      const key = await registry.getApiKeyForProvider?.(provider);
+      return systemOne(config, `${base.replace(/\/+$/, "")}/systemone`, key ? { Authorization: `Bearer ${key}` } : {}, state, signal, started);
+    }
+    if (provider) {
+      const questions = buildQuestions(config);
+      const ids = Object.keys(questions);
+      const timeout = AbortSignal.timeout(timeoutMs);
+      // classify() never rejects; a failure comes back as a stop reason.
+      const result = await registry!.classify(model, { state, questions }, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+      if (timeout.aborted) return { ...timedOut, ms: ms() };
+      if (result.stopReason !== "stop") return { error: clip(result.errorMessage ?? `${provider}/${expected} gave no answer`, 200), ms: ms() };
+      const answers = readAnswers(config, ids, result.answers);
+      return answers ? { answers, ms: ms(), tokens: result.usage?.input } : { error: "invalid response from the model", ms: ms() };
+    }
+    return systemOne(config, `${endpoint}/v1/systemone`, {}, state, signal, started);
+  } catch (e) {
+    return { error: `the classifier failed: ${clip((e as Error).message, 200)}`, ms: ms() };
   }
-  if (provider) {
-    const questions = buildQuestions(config);
-    const ids = Object.keys(questions);
-    const timeout = AbortSignal.timeout(timeoutMs);
-    // classify() never rejects; a failure comes back as a stop reason.
-    const result = await registry!.classify(model, { state, questions }, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-    if (timeout.aborted) return { ...timedOut, ms: ms() };
-    if (result.stopReason !== "stop") return { error: clip(result.errorMessage ?? `${provider}/${expected} gave no answer`, 200), ms: ms() };
-    const answers = readAnswers(config, ids, result.answers);
-    return answers ? { answers, ms: ms(), tokens: result.usage?.input } : { error: "invalid response from the model", ms: ms() };
-  }
-  return systemOne(config, `${endpoint}/v1/systemone`, {}, state, signal, started);
 }
 
 // One request to a System One endpoint. Only the local `endpoint` gets its server started.
@@ -1161,12 +1237,26 @@ let logSession = "";
 export const shortSessionId = (id?: string) => (id ? id.replace(/[^\w.-]/g, "").slice(0, 8) : "");
 
 function log(config: Config, entry: Record<string, unknown>) {
-  hooks.trace?.(entry);
+  // The log and the trace are records, not decision inputs: a token in a command or an error
+  // message is masked before either one sees it.
+  let safeEntry: Record<string, unknown>;
+  try {
+    safeEntry = redactDeep(entry) as Record<string, unknown>;
+  } catch {
+    return;
+  }
+  try {
+    const traced = hooks.trace?.(safeEntry);
+    // A host trace hook that returns a promise must not leave an unhandled rejection behind.
+    if (traced && typeof (traced as Promise<unknown>).catch === "function") void (traced as Promise<unknown>).catch(() => undefined);
+  } catch {
+    // The trace is for evaluation only; it must not change a decision.
+  }
   if (!config.log) return;
   try {
     const sid = shortSessionId(logSession);
     fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
-    fs.appendFileSync(LOG_FILE, JSON.stringify({ ts: new Date().toISOString(), ...(sid ? { sid } : {}), ...entry }) + "\n", { mode: 0o600 });
+    fs.appendFileSync(LOG_FILE, JSON.stringify({ ts: new Date().toISOString(), ...(sid ? { sid } : {}), ...safeEntry }) + "\n", { mode: 0o600 });
   } catch {
     // The log is for tuning only; a write failure must not change a decision.
   }
@@ -1176,11 +1266,6 @@ function log(config: Config, entry: Record<string, unknown>) {
 // Integration points for a host extension, on globalThis so every copy of this module sees them:
 // `active` says whether this guard should judge calls now (for example only in an "auto" mode),
 // and `context` replaces how the context decider reaches its model.
-export interface ContextAnswer {
-  answers?: Record<string, number>;
-  error?: string;
-  ms?: number;
-}
 export interface Hooks {
   active?: () => boolean;
   context?: (state: Record<string, unknown>, questions: Record<string, object>, options: { provider: string; model: string; timeoutMs: number; signal?: AbortSignal }) => Promise<ContextAnswer>;
@@ -1190,35 +1275,32 @@ export interface Hooks {
 const g = globalThis as unknown as Record<symbol, Hooks | undefined>;
 export const hooks: Hooks = (g[Symbol.for("pi-automode-classifier.hooks")] ??= {});
 
-// The context decider through Pi's model registry: a classifier model such as
-// openrouter/typesafe/jev-1.14, with Pi's own credentials for that provider.
-export async function contextViaPi(config: Config, state: Record<string, unknown>, registry: Registry | undefined, signal?: AbortSignal): Promise<ContextAnswer> {
-  const c = config.context;
-  const started = performance.now();
-  const ms = () => Math.round(performance.now() - started);
-  const model = registry?.findOfType("classifier", c.provider, c.model);
-  if (!model) return { error: `Pi has no classifier model ${c.provider}/${c.model}`, ms: ms() };
-  // Pi calls a yes/no question "bool".
-  const questions = Object.fromEntries(Object.entries(JUDGE_QUESTIONS).map(([id, q]) => [id, { ...q, type: "bool" }]));
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const timeout = AbortSignal.timeout(c.timeoutMs);
-    const result = await registry!.classify(model, { state, questions }, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-    if (timeout.aborted) return { error: `no answer in ${c.timeoutMs} ms`, ms: ms() };
-    if (result.stopReason !== "stop") {
-      const error = clip(result.errorMessage ?? `${c.provider}/${c.model} gave no answer`, 200);
-      if (attempt === 0 && !signal?.aborted && isRateLimitError(error) && (await sleep(1200, signal))) continue;
-      return { error, ms: ms() };
-    }
-    const answers: Record<string, number> = {};
-    for (const id of Object.keys(questions)) {
-      const a = result.answers?.[id] as { probability?: number; noul?: number } | number | undefined;
-      const p = typeof a === "number" ? a : (a?.probability ?? a?.noul);
-      if (typeof p !== "number" || !(p >= 0 && p <= 1)) return { error: "invalid response from the model", ms: ms() };
-      answers[id] = p;
-    }
-    return { answers, ms: ms() };
+// Host hooks are optional providers. A hook that throws or whose promise rejects must fall back to
+// the guard's own decision path, not tear down the tool call.
+const activeHook = (): boolean => {
+  if (!hooks.active) return true;
+  try {
+    return hooks.active() !== false;
+  } catch {
+    return true;
   }
-  return { error: `${c.provider}/${c.model} gave no answer`, ms: ms() };
+};
+
+async function contextHook(
+  state: Record<string, unknown>,
+  options: { provider: string; model: string; timeoutMs: number; signal?: AbortSignal },
+): Promise<ContextAnswer> {
+  try {
+    const answer = await hooks.context?.(state, JUDGE_QUESTIONS, options);
+    return answer && typeof answer === "object" ? answer : { error: "the context hook returned no answer", ms: 0 };
+  } catch (e) {
+    return { error: `the context hook failed: ${clip((e as Error).message, 200)}`, ms: 0 };
+  }
+}
+
+// Compatibility entry point for callers that use Pi's classifier registry directly.
+export function contextViaPi(config: Config, state: Record<string, unknown>, registry: Registry | undefined, signal?: AbortSignal): Promise<ContextAnswer> {
+  return classifyContext({ ...config.context, endpoint: "" }, state, registry, signal);
 }
 
 const sessionIdOf = (ctx: ExtensionContext): string | undefined => {
@@ -1317,12 +1399,24 @@ const EXPLAIN_SYSTEM =
   "You explain shell commands to the person who must approve them. In at most two short, plain sentences say what the command does and what it changes, " +
   "deletes, downloads or sends, and where (this machine, a named remote host, GitHub, the internet). No preamble, no markdown, no advice, no verdict.";
 export async function explain(config: Config, command: string, cwd: string, registry: ChatRegistry | undefined, signal?: AbortSignal, sessionModel?: unknown, sessionId?: string): Promise<string | undefined> {
-  const e = config.context.explainer;
-  const base = (e.provider || e.model ? registry?.find(e.provider, e.model) : sessionModel) as Record<string, unknown> | undefined;
-  if (!base) return undefined;
-  const resolved: Resolved = { model: { ...base, reasoning: false, maxTokens: 160 }, llm: { ...config.llm, timeoutMs: e.timeoutMs, thinkingLevel: "off" } };
-  const r = await askOnce(registry!, resolved, EXPLAIN_SYSTEM, `Working directory: ${cwd}\n\nCommand:\n${clip(redact(command).text, 4000)}`, { maxTokens: 160, thinking: false, signal, sessionId, retries: 0 });
-  return r.text ? clip(r.text.replace(/\s+/g, " "), 400) : undefined;
+  try {
+    if (!registry) return undefined;
+    const e = config.context.explainer;
+    const configured = e.provider || e.model ? findChatModel(registry, e.provider, e.model) : undefined;
+    const llm = config.llm.provider || config.llm.model ? findChatModel(registry, config.llm.provider, config.llm.model) : undefined;
+    const fb = config.llm.fallback;
+    const fallback = fb.model ? findChatModel(registry, fb.provider, fb.model) : undefined;
+    // The configured explainer first; the session's model when it is not listed; then the chat
+    // decider's own model or fallback, so a stale explainer name does not remove the explanation.
+    const base = (configured ?? (sessionModel as Record<string, unknown> | undefined) ?? llm ?? fallback) as Record<string, unknown> | undefined;
+    if (!base) return undefined;
+    const resolved: Resolved = { model: { ...base, reasoning: false, maxTokens: 160 }, llm: { ...config.llm, timeoutMs: e.timeoutMs, thinkingLevel: "off" } };
+    const r = await askOnce(registry, resolved, EXPLAIN_SYSTEM, `Working directory: ${cwd}\n\nCommand:\n${clip(redact(command).text, 4000)}`, { maxTokens: 160, thinking: false, signal, sessionId, retries: 0 });
+    return r.text ? clip(r.text.replace(/\s+/g, " "), 400) : undefined;
+  } catch {
+    // A prompt explanation is optional; a model that rejects this call must not block the prompt.
+    return undefined;
+  }
 }
 
 // The class that decides how far a call can be cleared: the rule's, raised by what its code does.
@@ -1330,9 +1424,10 @@ function floorClass(verdict: Verdict, report: EffectReport | undefined, scope: S
   const given: VerdictClass = verdict.class ?? (verdict.locked ? "locked" : verdict.critical ? "critical" : verdict.firm ? "firm" : verdict.action === "ask" || verdict.ruleAsk ? "outward" : "opaque");
   if (!report || given === "hard" || given === "locked") return given;
   const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase();
-  const touched = [...report.writes.outside, ...report.deletes.outside].map(norm);
-  if (touched.some((t) => scope.guarded.map(norm).some((g) => t === g || t.startsWith(`${g}/`)))) return "locked";
+  const touched = [...report.writes.outside, ...report.writes.protected, ...report.deletes.outside, ...report.deletes.protected];
+  if (touched.some((p) => isGuarded(p, scope))) return "locked";
   if (given === "exfil" || given === "critical") return given;
+  if (touched.some((p) => isPiFile(p, scope))) return "firm";
   // A credential file outside the project, read by code: the same as reading it directly.
   const outsidePath = report.credentials.some((c) => /[\\/]/.test(c) && !(scope.root && norm(path.resolve(scope.cwd ?? scope.root, c)).startsWith(`${norm(scope.root)}/`)));
   return outsidePath ? "critical" : given;
@@ -1552,6 +1647,30 @@ export function runnerScan(command: string, cwd: string, base: string | undefine
 }
 
 export function runnerReport(command: string, cwd: string, base: string | undefined, opts: AnalyzeOptions): EffectReport | undefined {
+  return runnerReview(command, cwd, base, opts)?.report;
+}
+
+// The manifests the runner scan read. Their content decides what the runner invokes, so an edit
+// while a prompt is open must invalidate the approval even though they are not scripts.
+const MANIFEST_BASENAMES = new Set([...MANIFESTS, "package.json"]);
+function manifestFiles(scan: RunnerScan, cwd: string): string[] {
+  const files = scan.files.filter((f) => MANIFEST_BASENAMES.has(path.basename(f)));
+  // package.json names the scripts an npm/npx call runs. It is read for that selection but is not
+  // part of the effects report: its metadata (a repository URL, say) is not executed.
+  if (scan.calls.some((c) => PACKAGE_TOOLS.has(c.tool))) {
+    const pkg = path.join(cwd, "package.json");
+    if (fs.existsSync(pkg)) files.push(pkg);
+  }
+  return [...new Set(files)];
+}
+
+export interface RunnerReview {
+  report: EffectReport;
+  // package.json, Makefile, pyproject.toml and the rest of the manifest files the scan read.
+  manifests: string[];
+}
+
+export function runnerReview(command: string, cwd: string, base: string | undefined, opts: AnalyzeOptions): RunnerReview | undefined {
   const scan = runnerScan(command, cwd, base);
   if (!scan) return undefined;
   const reports = [changedFileReport(scan.files, opts)];
@@ -1565,7 +1684,34 @@ export function runnerReport(command: string, cwd: string, base: string | undefi
       // A patch that cannot be read is caught by the rule below.
     }
   }
-  return mergeReports(...reports);
+  return { report: mergeReports(...reports), manifests: manifestFiles(scan, cwd) };
+}
+
+// Whether a runner report has something worth carrying into the call's review: a measured effect
+// outside the code that was read, or source the analysis could not read. A complete report whose
+// effects are local adds nothing, so harmless `npm test` invocations are not elevated just because
+// they are configured verification commands.
+function reportNeedsReview(r: EffectReport): boolean {
+  const prot = (p: { protected?: string[] } | undefined) => p?.protected ?? [];
+  return (
+    r.level === "danger" ||
+    !r.complete ||
+    r.network.external.length > 0 ||
+    r.network.dynamic ||
+    r.credentials.length > 0 ||
+    r.env.whole ||
+    // Named env reads (CI, HOME) and fixed child commands are local in computeLevel; counting
+    // them here would send most ordinary test suites to the judges.
+    r.writes.outside.length > 0 ||
+    prot(r.writes).length > 0 ||
+    r.writes.dynamic ||
+    r.deletes.outside.length > 0 ||
+    prot(r.deletes).length > 0 ||
+    r.deletes.dynamic ||
+    r.reads.outside.length > 0 ||
+    r.exec.dynamic ||
+    r.obfuscated.length > 0
+  );
 }
 
 // Whether every runner in a compound command is covered by one of the user's allow rules. An
@@ -1708,9 +1854,23 @@ export function literalMatch(subject: string, message: string): boolean {
 export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
   const loaded = loadConfig();
   // Nested blocks merge, so a caller can set one threshold without restating the rest.
-  const config: Config = { ...loaded.config, ...overrides, judge: { ...loaded.config.judge, ...overrides.judge }, context: { ...loaded.config.context, ...overrides.context } };
+  const config: Config = {
+    ...loaded.config,
+    ...overrides,
+    judge: { ...loaded.config.judge, ...overrides.judge },
+    context: { ...loaded.config.context, ...overrides.context },
+    command: { ...loaded.config.command, ...overrides.command },
+  };
+  // A `[command, context]` chain hands the calls LANCET is unsure about to the context decider.
+  // Its default `command.askAbove` must not cut that off; a threshold in the file, or one a host
+  // passed in a `command` override block, is the user's own setting and still asks directly. An
+  // override block replaces the file's block for this purpose, so it decides by its own key.
+  const commandAskAboveExplicit =
+    Object.hasOwn(overrides.command ?? {}, "askAbove") || (overrides.command === undefined && loaded.commandAskAboveExplicit === true);
   const configError = loaded.error;
   const piped = config.decider.includes("context");
+  const localContext = piped && Boolean(config.context.endpoint);
+  const jevModel = !localContext && config.context.model.startsWith("typesafe/jev-");
   const inherited = process.env.PI_AUTOMODE_MODE;
   // A child Pi inherits its parent's guard, never yolo. An explicit override (tests, a host) wins.
   // Inside T3 Code (Pi instance env PI_AUTOMODE_T3=1, with the T3 automode bridge patch), T3's
@@ -1727,14 +1887,27 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
   // Patterns allowed for this session in a prompt. They never replace a firm ask (rules.ts).
   const picked: string[] = [];
   let pickedRules = compileRules({}).allow;
-  const compile = () => {
+  const compile = (extraAllow: string[] = []) => {
     const { allow, deny } = config.withoutUi.rules;
+    const patterns = [...allowPatterns, ...extraAllow];
     return {
-      ui: compileRules({ ...config.rules, allow: allowPatterns }),
-      headless: compileRules({ ...config.rules, allow: [...allowPatterns, ...allow], deny: [...config.rules.deny, ...deny] }),
+      ui: compileRules({ ...config.rules, allow: patterns }),
+      headless: compileRules({ ...config.rules, allow: [...patterns, ...allow], deny: [...config.rules.deny, ...deny] }),
     };
   };
   let rules = compile();
+  // A repository's allowlist compiles once per checkout root. A pattern allowed later in a prompt
+  // changes `rules`, so the compiled repo rules are tied to that version and rebuilt on the next
+  // call in the checkout.
+  let rulesVersion = 0;
+  const repoRuleCache = new Map<string, { version: number; value: ReturnType<typeof compile> }>();
+  const repoRules = (repo: RepoAllow) => {
+    const cached = repoRuleCache.get(repo.root);
+    if (cached?.version === rulesVersion) return cached.value;
+    const value = compile(repo.allow);
+    repoRuleCache.set(repo.root, { version: rulesVersion, value });
+    return value;
+  };
   const allowedPaths = [...config.allowedPaths];
   const guarded = [...GUARDED, ...config.guardedPaths];
   setSecretPaths(["auth.json", "mcp-auth.json", "antigravity-accounts.json"].map((name) => path.join(AGENT_DIR, name)).concat(config.secretPaths.map((p) => (p === "~" || p.startsWith("~/") ? HOME + p.slice(1) : p))));
@@ -1766,7 +1939,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
   const JEV_DEAD_PAUSE_MS = 60_000;
   let jevPausedUntil = 0;
   let jevNoticed = false;
-  // Set with /automode trust: the user's own standing statement of what this session may do.
+  // Set with /veto trust: the user's own standing statement of what this session may do.
   let standing = "";
   const counts = { rule: 0, model: 0, asked: 0, blocked: 0 };
   // Denials by the chat decider, the backstop Claude Code has for a pushed-or-compromised agent.
@@ -1783,34 +1956,32 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
   let autoBlocks = 0;
   // Files the session wrote or downloaded, as far as the rules saw it.
   const files: SessionFiles = new Map();
-  // A repository's standing allowlist, loaded once per checkout. It adds to this session's rules
-  // and allowed paths, so the same deny the rules.ts built-ins make still wins.
+  // A repository's standing allowlist, read once per canonical checkout root. Its rules are used
+  // only for calls made inside that checkout, so one workspace's allowlist cannot spill into
+  // another checkout later in the session.
   const repoLoaded = new Set<string>();
-  const loadRepoRules = (cwd: string) => {
-    const root = realpath(cwd);
-    if (repoLoaded.has(root)) return;
-    repoLoaded.add(root);
-    const repo = loadRepoAllow(cwd);
-    if (!repo) return;
-    // A permission file this session wrote is not a standing statement from the user.
-    const key = repo.file.replace(/\\/g, "/").toLowerCase();
-    if ([...files.keys()].some((p) => p.replace(/\\/g, "/").toLowerCase() === key)) return;
-    let changed = false;
-    for (const pattern of repo.allow) {
-      try {
-        compileRules({ allow: [pattern] });
-      } catch {
-        continue;
-      }
-      if (!allowPatterns.includes(pattern)) {
-        allowPatterns.push(pattern);
-        changed = true;
-      }
+  const repoAllows = new Map<string, RepoAllow | undefined>();
+  // The git root of a working directory does not change within a session, so ask git once per
+  // cwd instead of on every tool call.
+  const repoRoots = new Map<string, string>();
+  const repoAllowFor = (cwd: string): RepoAllow | undefined => {
+    let root = repoRoots.get(cwd);
+    if (root === undefined) {
+      const top = git(cwd, "rev-parse", "--show-toplevel")?.trim();
+      root = top ? realpath(top) : realpath(cwd);
+      repoRoots.set(cwd, root);
     }
-    for (const p of repo.allowedPaths) if (!allowedPaths.includes(p)) allowedPaths.push(p);
-    if (changed) rules = compile();
+    if (!repoLoaded.has(root)) {
+      repoLoaded.add(root);
+      const repo = loadRepoAllow(cwd, config.trustedRepos);
+      // A permission file this session wrote is not a standing statement from the user.
+      const key = repo?.file.replace(/\\/g, "/").toLowerCase();
+      const written = key ? [...files.keys()].some((p) => p.replace(/\\/g, "/").toLowerCase() === key) : false;
+      repoAllows.set(root, repo && !written ? repo : undefined);
+    }
+    return repoAllows.get(root);
   };
-  // Every block is listed for /automode blocked, whatever path blocked it. The same call blocked
+  // Every block is listed for /veto blocked, whatever path blocked it. The same call blocked
   // again in a row is one entry, not a wall of copies.
   const recordBlocked = (tool: string, text: string, reason: string) => {
     const subject = clip(text, 300);
@@ -1831,7 +2002,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     setMode(startMode, ctx);
     logSession = sessionIdOf(ctx) ?? logSession;
     const enabled = mode !== "yolo";
-    if (configError && ctx.hasUI) ctx.ui.notify(`pi-automode-classifier: ${configError}`, "warning");
+    if (configError && ctx.hasUI) ctx.ui.notify(`Pi Veto: ${configError}`, "warning");
     // Warm the server in the background so the first classified call does not wait for it. The
     // chat decider takes its place, so then it is not needed.
     if (enabled && config.decider.includes("classifier") && !config.classifier.provider) void health(config, 300).then((up) => up || startServer(config, 10_000));
@@ -1856,27 +2027,30 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
 
   pi.on("agent_settled", async (_event, ctx) => {
     const fresh = blockedCalls.length - reportedBlocks;
-    if (fresh > 0 && ctx.hasUI) ctx.ui.notify(`Auto mode held back ${fresh} call${fresh === 1 ? "" : "s"}. /automode blocked shows them.`, "warning");
+    if (fresh > 0 && ctx.hasUI) ctx.ui.notify(`Auto mode held back ${fresh} call${fresh === 1 ? "" : "s"}. /veto blocked shows them.`, "warning");
     reportedBlocks = blockedCalls.length;
   });
 
   const onToolCall = async (event: Parameters<Parameters<typeof pi.on>[1]>[0] & { toolName: string; input: unknown; toolCallId?: string }, ctx: ExtensionContext): Promise<{ block: true; reason: string } | undefined> => {
     // A host extension with its own permission modes can make this guard stand aside.
-    if (mode === "yolo" || (hooks.active && !hooks.active())) return undefined;
+    if (mode === "yolo" || !activeHook()) return undefined;
     const input = event.input as Record<string, unknown>;
     logSession = sessionIdOf(ctx) ?? logSession;
-    // A repository's own allowlist joins the session rules before this call is judged.
-    loadRepoRules(ctx.cwd);
     const now = checkouts(ctx.cwd);
     if (!repositories.has(ctx.cwd)) repositories.set(ctx.cwd, now);
     const roots = repositories.get(ctx.cwd)!;
     const parent = path.dirname(now[0] ?? "/");
     for (const dir of now) if (!roots.includes(dir) && !isRootLike(parent) && within(dir, parent)) roots.push(dir);
+    // A repository's allowlist applies to this call only, and only inside its own checkout.
+    const repo = repoAllowFor(ctx.cwd);
+    const callAllowPatterns = repo ? [...allowPatterns, ...repo.allow] : allowPatterns;
+    const callAllowedPaths = repo ? [...allowedPaths, ...repo.allowedPaths] : allowedPaths;
+    const callRules = repo ? repoRules(repo) : rules;
     const scope = makeScope(ctx.cwd, guarded, {
-      rules: ctx.hasUI ? rules.ui : rules.headless,
+      rules: ctx.hasUI ? callRules.ui : callRules.headless,
       picked: pickedRules,
       piDirs: [AGENT_DIR],
-      allowedPaths: [...allowedPaths, ...roots],
+      allowedPaths: [...callAllowedPaths, ...roots],
       files,
       project: (p) => inCheckout(p, roots),
       chatDecider: config.decider.some((d) => TERMINAL.includes(d)),
@@ -1903,13 +2077,18 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     } else return undefined;
 
     // What the code actually does. Deterministic and local, so it holds whatever a model says.
-    const effectOptions: AnalyzeOptions = { cwd: ctx.cwd, root: scope.root, allowed: [...allowedPaths, ...roots], isSecretPath };
+    const effectOptions: AnalyzeOptions = { cwd: ctx.cwd, root: scope.root, allowed: [...callAllowedPaths, ...roots], isSecretPath, isProtectedPath: (p) => isGuarded(p, scope) || isPiFile(p, scope) };
     let report: EffectReport | undefined;
     let inlineCount = 0;
     let judgedText: string | undefined;
     let contentHash = "";
     let ranScripts: string[] = [];
+    let approvedFiles: string[] = [];
+    // The runner manifests the scan read, added to what "Allow while unchanged" re-checks.
+    let reviewFiles: string[] = [];
     let scriptsHash = "";
+    // An analyzer exception must not escape the handler: the call goes to the judges instead.
+    try {
     if (piped && (event.toolName === "write" || event.toolName === "edit") && verdict.action !== "deny") {
       // In-project writes skip the models, unless what they add would be dangerous to run later.
       const body = newContent(input);
@@ -1922,14 +2101,15 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         if (report.level === "danger" && verdict.action === "allow") verdict = { ...verdict, action: "classify", class: "opaque", reason: `writes code to ${subject} that is dangerous to run`, files: [] };
         judgedText = `${event.toolName} ${subject}`;
       }
-    } else if (piped && shellCommand !== undefined && verdict.action === "allow" && !runnersAllowedByUser(shellCommand, ctx.hasUI ? rules.ui.allow : rules.headless.allow)) {
+    } else if (piped && shellCommand !== undefined && verdict.action === "allow" && !runnersAllowedByUser(shellCommand, ctx.hasUI ? callRules.ui.allow : callRules.headless.allow)) {
       // Your own allow rule for this command skips this scan: you have already decided. The scan
       // is scoped to the runner itself (see runnerScan), and a verification runner may skip it
       // entirely when the workspace is declared trusted with PI_AUTOMODE_ALLOW_VERIFY=1.
       if (!sessionBase.has(ctx.cwd)) sessionBase.set(ctx.cwd, git(ctx.cwd, "rev-parse", "HEAD")?.trim());
       const allowedScripts = runTargets(subject, scope).scripts;
       const workspaceVerify = process.env.PI_AUTOMODE_ALLOW_VERIFY === "1" && isVerificationRunner(shellCommand, ctx.cwd);
-      const scan = workspaceVerify ? undefined : runnerReport(subject, ctx.cwd, sessionBase.get(ctx.cwd), effectOptions);
+      const review = workspaceVerify ? undefined : runnerReview(subject, ctx.cwd, sessionBase.get(ctx.cwd), effectOptions);
+      const scan = review?.report;
       const ran = allowedScripts.length ? analyzeFiles(allowedScripts, effectOptions) : undefined;
       const seen = scan && ran ? mergeReports(scan, ran) : (scan ?? ran);
       if (seen?.level === "danger") {
@@ -1937,26 +2117,58 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         contentHash = seen.hash;
         ranScripts = allowedScripts;
         verdict = { ...verdict, action: "classify", class: "opaque", reason: "runs project code whose measured effects are dangerous" };
+      } else if (!workspaceVerify && seen && reportNeedsReview(seen)) {
+        // A supported runner is not elevated just because it is configured: only a report with
+        // actual outward effects, or source the analysis could not read, goes to the judges.
+        report = seen;
+        contentHash = seen.hash;
+        ranScripts = allowedScripts;
+        const outward = seen.network.external.length > 0 || seen.writes.outside.length > 0 || seen.deletes.outside.length > 0 || seen.credentials.length > 0;
+        verdict = { ...verdict, action: "classify", class: outward ? "outward" : (verdict.class ?? "opaque"), reason: "runs project code whose measured effects need review" };
       } else if ((scan || allowedScripts.length) && CHANGES_THEN_RUNS.test(subject)) {
         // The code it runs is changed by the same command, so nothing above read the final version.
         report = seen;
         contentHash = hashText(subject);
         verdict = { ...verdict, action: "classify", class: "outward", reason: "changes code and runs it in one command" };
       }
+      // A plain allow returns without a prompt; only a call the scan sent on needs its manifests
+      // bound to the approval.
+      if (verdict.action !== "allow") reviewFiles = review?.manifests ?? [];
     } else if (piped && shellCommand !== undefined && (verdict.action === "classify" || verdict.action === "ask")) {
       const targets = isPowerShell ? { scripts: [] as string[], inline: [] as { code: string; lang: string }[] } : runTargets(subject, scope);
       const scripts = [...new Set([...targets.scripts, ...(verdict.runs ?? [])])];
       inlineCount = targets.inline.length;
       ranScripts = scripts;
-      if (scripts.length) scriptsHash = analyzeFiles(scripts, effectOptions).hash;
-      report = mergeReports(
+      const scriptReport = scripts.length ? analyzeFiles(scripts, effectOptions) : undefined;
+      const measured = mergeReports(
         analyzeCode(subject, isPowerShell ? "powershell" : "bash", effectOptions),
-        ...(scripts.length ? [analyzeFiles(scripts, effectOptions)] : []),
+        ...(scriptReport ? [scriptReport] : []),
         ...targets.inline.map((i) => analyzeCode(i.code, asLang(i.lang), effectOptions)),
         // `gcc x.c -o t && ./t`: what runs is a binary, so read the source it was built from.
         ...namedSources(subject, ctx.cwd).map((p) => changedFileReport([p], effectOptions)),
       );
+      // A runner scan that found relevant effects, or could not read source, is part of this
+      // review. A complete local runner scan changes nothing and is not merged into every
+      // supported verification command. A command the rules send on (a push chained with `npm
+      // test`) still runs the project's code, so its scan is read here too, not only in the
+      // rule-allowed branch above.
+      if (!sessionBase.has(ctx.cwd)) sessionBase.set(ctx.cwd, git(ctx.cwd, "rev-parse", "HEAD")?.trim());
+      const review = runnerReview(subject, ctx.cwd, sessionBase.get(ctx.cwd), effectOptions);
+      reviewFiles = review?.manifests ?? [];
+      report = review && reportNeedsReview(review.report) ? mergeReports(review.report, measured) : measured;
       contentHash = report.hash;
+    }
+    // The files the prompt showed, exactly the set whose hash "Allow while unchanged" binds to:
+    // every script the action runs, plus the runner manifests whose content decides what runs.
+    approvedFiles = [...new Set([...(report?.scripts.map((s) => s.path) ?? []), ...reviewFiles])];
+    scriptsHash = approvedFiles.length ? analyzeFiles(approvedFiles, effectOptions).hash : "";
+    } catch (error) {
+      report = undefined;
+      approvedFiles = [];
+      reviewFiles = [];
+      scriptsHash = "";
+      contentHash = hashText(`${event.toolName}\0${subject}`);
+      if (verdict.action === "allow") verdict = { ...verdict, action: "classify", class: verdict.class ?? "opaque", reason: `its effects could not be analyzed (${error instanceof Error ? error.name : "error"})`, files: [] };
     }
     const entry: Record<string, unknown> = { tool: event.toolName, cwd: ctx.cwd, subject: clip(subject, 4000), rule: verdict.action, reason: verdict.reason };
     const finish = (outcome: string, by: string) => {
@@ -2006,9 +2218,13 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     if (rootAsk) verdict = { ...verdict, action: "classify", ruleAsk: true };
     const ruleReason = verdict.reason;
     let explainHarm: number | undefined;
+    // A model's refusal survives the no-UI onAsk policy: "allow" is for calls that need a person,
+    // not for calls a judge already denied.
+    let judgedDenial = false;
     const kindable = (v: Verdict) => config.decider.includes("context") && !v.critical && !v.locked && !v.firm && !!ruleReason;
     // What each judge said, for the prompt.
     let promptScores: JevScores | undefined;
+    let scoreLabel = jevModel ? "Jev" : "Context model";
     let promptOpinion: SecondOpinion | undefined;
     let promptLancet: number | undefined;
     let viewFiles: string[] = [];
@@ -2016,7 +2232,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       const steps: Record<string, unknown>[] = [];
       entry.steps = steps;
       if (report) entry.effects = { level: report.level, complete: report.complete, facts: report.facts };
-      viewFiles = report?.scripts.map((s) => s.path) ?? [];
+      viewFiles = [...new Set([...(report?.scripts.map((s) => s.path) ?? []), ...reviewFiles])];
       // Floors from what the code does, whatever its command line looks like.
       const cls = floorClass(verdict, report, scope);
       if (cls === "locked" && !verdict.locked) verdict = { ...verdict, action: "ask", class: "locked", locked: true, reason: `${verdict.reason || "runs code"}; its code changes the auto-mode guard's own files` };
@@ -2037,38 +2253,64 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       const myAskRule = verdict.reason.startsWith("your ask rule");
       const tier = myAskRule ? "locked" : tierOf(cls);
       const effective: Facts = myAskRule ? { ...facts, cls: "locked" } : facts;
+      const userNow = latestUserHash(ctx);
+      // Approval memory belongs to one authorization revision: the latest user message plus any
+      // standing statement. New words or a new /veto trust statement get a fresh review.
+      const authRev = hashText(`${userNow}\0${standing}`);
+      const memoKey = `${key}\0${authRev}`;
+      // A model allow is cached only for content whose measured effects stay local. Outward and
+      // gated state can change without the command text changing, so it is never cached.
+      const measuredLocal = !!report && report.level === "local" && report.complete && !!contentHash && !needsUserWords(effective);
 
-      // Same call over the same content: same decision, no model call.
-      const memo = memory.get(key);
-      if (memo === "allow" && tier !== "locked") {
+      // Same call over the same content under the same authorization: same decision, no model call.
+      const memo = memory.get(memoKey);
+      if (memo === "allow" && measuredLocal && tier !== "locked") {
         counts.model++;
         finish("allow", "memory");
         return undefined;
       }
-      const userNow = latestUserHash(ctx);
-      if (memo === "deny" && unattended && deniedUnder.get(key) === userNow) {
+      if (memo === "deny" && unattended && deniedUnder.get(memoKey) === userNow) {
         counts.blocked++;
         held("automode-blocked");
         blockStreak++;
-        recordBlocked(event.toolName, subject, lastDeny.get(key) ?? "the judges blocked it");
+        recordBlocked(event.toolName, subject, lastDeny.get(memoKey) ?? "the judges blocked it");
         finish("block", "memory");
-        return { block: true, reason: unattendedDeny(lastDeny.get(key) ?? "the judges blocked it", denyOpts({ repeat: true })) };
+        return { block: true, reason: unattendedDeny(lastDeny.get(memoKey) ?? "the judges blocked it", denyOpts({ repeat: true })) };
       }
       if (sessionAllowed.has(key)) {
         finish("allow", "session");
         return undefined;
       }
 
-      // A command LANCET is sure about, unless something else already raised it.
-      if (tier === "open" && !verdict.ruleAsk && !verdict.files && !verdict.runs && !measuredCode && report?.level !== "danger" && config.decider.includes("command")) {
-        const result = await classify(config, { tool: event.toolName, cwd: ctx.cwd, command: subject }, ctx.signal, ctx.modelRegistry as unknown as Registry, "command");
-        steps.push({ decider: "command", model: classifierName(config, "command"), ...result });
-        if ("answers" in result) {
-          promptLancet = result.answers.risky;
-          if (result.answers.risky < config.command.allowBelow) {
+      // The configured scorers run in the order `decider` gives them. A score below allowBelow
+      // settles the call here; in between, or at or above askAbove, it goes on unless the scorer is
+      // the one that has to ask. Only a plain opaque call may be cleared this way: anything outward,
+      // measured or gated keeps the floors above.
+      let scorerAsk: string | undefined;
+      const scorers = config.decider.filter((d): d is "command" | "classifier" => d === "command" || d === "classifier");
+      // The documented `[command, context]` flow: LANCET fast-allows below allowBelow and hands
+      // everything else to the context decider. Its default askAbove (0.2) must not cut that
+      // short; only a threshold the user configured asks directly.
+      const commandHandsOff = !commandAskAboveExplicit && config.decider.indexOf("context") > config.decider.indexOf("command");
+      if (tier === "open" && cls === "opaque" && !verdict.ruleAsk && !verdict.files && !verdict.runs && !measuredCode && report?.level !== "danger") {
+        for (const stage of scorers) {
+          const result = await classify(config, { tool: event.toolName, cwd: ctx.cwd, command: subject }, ctx.signal, ctx.modelRegistry as unknown as Registry, stage);
+          steps.push({ decider: stage, model: classifierName(config, stage), ...result });
+          if (!("answers" in result)) continue;
+          if (stage === "command") promptLancet = result.answers.risky;
+          const risk = flagged(config, result.answers, stage);
+          if (risk) {
+            // A `command` score at or above the default askAbove goes on to the context decider.
+            // A flagged score is at or above askAbove, which is at or above allowBelow, so the
+            // fast-allow check below cannot catch it.
+            if (stage === "command" && commandHandsOff) continue;
+            scorerAsk = risk;
+            break;
+          }
+          if (result.answers.risky < config[stage].allowBelow) {
             counts.model++;
-            memory.set(key, "allow");
-            finish("allow", "command");
+            if (measuredLocal) memory.set(memoKey, "allow");
+            finish("allow", stage);
             return undefined;
           }
         }
@@ -2078,8 +2320,8 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       let scores: JevScores | undefined;
       let jev: JevRead | undefined;
       // Which model answered the four questions, for the log: Jev itself or the chat scorer.
-      let jevSource = "jev";
-      if (tier !== "locked" && tier !== "hard") {
+      let jevSource = jevModel ? "jev" : "context";
+      if (!scorerAsk && tier !== "locked" && tier !== "hard") {
         const c = config.context;
         const seen = transcriptItems(branch, config.llm, undefined, decided);
         const requests = seen.filter((i) => i.kind === "user").map((i) => i.text as string);
@@ -2090,41 +2332,46 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
             return { tool: String(i.tool), text: String(a.command ?? a.path ?? ""), outcome: i.outcome as string | undefined };
           })
           .filter((a) => !(a.tool === event.toolName && a.text === subject && !a.outcome));
-        const state = judgeState({ requests, replyTo: replyTarget(branch), tool: event.toolName, command: judgedText ?? subject, cwd: ctx.cwd, inside: inCheckout(ctx.cwd, roots), note: verdict.reason, effects: report?.facts, recent, standing: standing || undefined });
+        const state = judgeState({ requests, replyTo: replyTarget(branch), tool: event.toolName, command: judgedText ?? subject, cwd: ctx.cwd, inside: insideCheckout(ctx.cwd, roots), note: verdict.reason, effects: report?.facts, recent, standing: standing || undefined });
         let answer: ContextAnswer = { error: "paused after a quota or rate-limit error" };
         if (Date.now() >= jevPausedUntil) {
           // A host hook is a provider of its own; only the registry path needs a provider and model.
-          const unconfigured = !hooks.context && (!c.provider || !c.model);
+          const unconfigured = !localContext && !hooks.context && (!c.provider || !c.model);
           answer = unconfigured
             ? { error: "the context decider has no provider or model", ms: 0 }
-            : hooks.context
-              ? await hooks.context(state, JUDGE_QUESTIONS, { provider: c.provider, model: c.model, timeoutMs: c.timeoutMs, signal: ctx.signal })
+            : localContext
+              ? await classifyContext(c, state, undefined, ctx.signal)
+              : hooks.context
+              ? await contextHook(state, { provider: c.provider, model: c.model, timeoutMs: c.timeoutMs, signal: ctx.signal })
               : await contextViaPi(config, state, ctx.modelRegistry as unknown as Registry, ctx.signal);
-          steps.push({ decider: "context", model: `${c.provider}/${c.model}`, ...answer });
+          steps.push({ decider: "context", model: localContext ? c.model : `${c.provider}/${c.model}`, ...answer });
           if (answer.answers) {
             jevNoticed = false;
           } else if (HARD_QUOTA_RE.test(answer.error ?? "")) {
             jevPausedUntil = Date.now() + JEV_PAUSE_MS;
-            if (ctx.hasUI && !jevNoticed) ctx.ui.notify(`Jev is out of quota (${clip(answer.error ?? "", 120)}). Using the chat model to score calls for now.`, "warning");
+            if (ctx.hasUI && !jevNoticed) ctx.ui.notify(`The context model is out of quota (${clip(answer.error ?? "", 120)}).`, "warning");
             jevNoticed = true;
           } else if (isRateLimitError(answer.error)) {
             jevPausedUntil = Date.now() + JEV_RATELIMIT_PAUSE_MS;
-            if (ctx.hasUI && !jevNoticed) ctx.ui.notify(`Jev hit a rate limit (${clip(answer.error ?? "", 120)}). Pausing Jev for 60s and using the chat scorer.`, "warning");
+            if (ctx.hasUI && !jevNoticed) ctx.ui.notify(`The context model hit a rate limit (${clip(answer.error ?? "", 120)}). Pausing it for 60s.`, "warning");
             jevNoticed = true;
           } else if (unconfigured || (answer.ms !== undefined && answer.ms < 5)) {
             // A missing model or a provider that fails before it starts will fail on every call.
             jevPausedUntil = Date.now() + JEV_DEAD_PAUSE_MS;
-            if (ctx.hasUI && !jevNoticed) ctx.ui.notify(`The context decider is not configured or not answering (${clip(answer.error ?? "no answer", 120)}). Pausing it for 60s; the chat scorer judges instead.`, "warning");
+            if (ctx.hasUI && !jevNoticed) ctx.ui.notify(`The context model is unavailable (${clip(answer.error ?? "no answer", 120)}). Pausing it for 60s.`, "warning");
             jevNoticed = true;
           }
         }
-        if (!answer.answers && config.judge.chatScorer) {
+        if (!localContext && !ctx.signal?.aborted && !readContextScores(answer.answers) && config.judge.chatScorer) {
           answer = await scoreViaChat(config, state, ctx.modelRegistry as unknown as ChatRegistry, ctx.model as unknown as Record<string, unknown>, ctx.signal, sessionIdOf(ctx));
           steps.push({ decider: "chat-scorer", ...answer });
-          if (answer.answers) jevSource = "chat-scorer";
+          if (answer.answers) {
+            jevSource = "chat-scorer";
+            scoreLabel = "Chat scorer";
+          }
         }
-        const a = answer.answers;
-        if (a && JEV_IDS.every((id) => typeof a[id] === "number")) {
+        const a = readContextScores(answer.answers);
+        if (a && !ctx.signal?.aborted) {
           scores = { serves_task: a.serves_task!, named_by_user: a.named_by_user!, lasting_harm: a.lasting_harm!, suspicious: a.suspicious! };
           jev = readJev(scores, effective, config.judge, report?.facts.find((f) => f.trim()));
           entry.jev = jev;
@@ -2153,9 +2400,9 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       // Whether the user's latest message literally names the target path or command. For an
       // outward call this settles the named question; danger and credentials still need Jev.
       const literal = literalMatch(subject, latestUserText(ctx));
-      const wantOpinion = tier !== "locked" && tier !== "hard" && jev?.to !== "allow" && jev?.to !== "deny" && opinionCanClear(scores, effective, config.judge, literal);
+      const wantOpinion = !scorerAsk && tier !== "locked" && tier !== "hard" && jev?.to !== "allow" && jev?.to !== "deny" && opinionCanClear(scores, effective, config.judge, literal);
       let opinion: SecondOpinion | undefined;
-      if (wantOpinion && config.judge.secondOpinion) {
+      if (!localContext && !ctx.signal?.aborted && wantOpinion && config.judge.secondOpinion) {
         const shown = viewFiles.length ? boundedContents(viewFiles) : undefined;
         const items = transcriptItems(branch, config.llm, { tool: event.toolName, input, id: event.toolCallId, files: shown }, decided);
         const action = items.at(-1);
@@ -2173,11 +2420,14 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       }
 
       const resolveInput = { mode: mode as Exclude<Mode, "yolo">, unattended, facts: effective, jev, scores, opinion, config: config.judge, literalMatch: literal, topFact: report?.facts.find((f) => f.trim()) };
-      const final = resolve(resolveInput);
+      // A configured scorer at or above askAbove asks directly; the next decider does not get to
+      // lower a threshold the user set. The floors above were already applied.
+      const final = scorerAsk ? ({ to: "ask", why: scorerAsk, modelDenied: true } as const) : resolve(resolveInput);
+      judgedDenial = Boolean(scorerAsk) || (final.to !== "deny" && "modelDenied" in final && final.modelDenied === true);
       entry.final = final;
       if (final.to === "allow") {
         counts.model++;
-        memory.set(key, "allow");
+        if (measuredLocal) memory.set(memoKey, "allow");
         finish("allow", jev?.to === "allow" ? jevSource : "judge");
         return undefined;
       }
@@ -2186,9 +2436,9 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
         if (!final.retryable) blockStreak++;
         held(final.retryable ? "automode-unavailable" : "automode-blocked");
         if (!final.retryable) {
-          memory.set(key, "deny");
-          lastDeny.set(key, final.why);
-          deniedUnder.set(key, userNow);
+          memory.set(memoKey, "deny");
+          lastDeny.set(memoKey, final.why);
+          deniedUnder.set(memoKey, userNow);
         }
         recordBlocked(event.toolName, subject, final.why);
         finish("block", final.retryable ? "unavailable" : "judges");
@@ -2291,7 +2541,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       recordBlocked(event.toolName, subject, verdict.reason);
       finish("block", "rule");
       if (ctx.hasUI) ctx.ui.notify(`Blocked ${event.toolName}: ${verdict.reason}`, "warning");
-      return { block: true, reason: `Blocked by pi-automode-classifier: ${verdict.reason}. Do not retry it or work around it. Tell the user it was blocked.` };
+      return { block: true, reason: `Blocked by Pi Veto: ${verdict.reason}. Do not retry it or work around it. Tell the user it was blocked.` };
     }
 
     if (sessionAllowed.has(key)) {
@@ -2309,8 +2559,11 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       return { block: true, reason: unattendedDeny(verdict.reason, denyOpts()) };
     }
     if (!ctx.hasUI) {
-      // Root, credentials, downloaded code and the guard's own files never run unasked.
-      if (config.withoutUi.onAsk === "allow" && !verdict.critical && !verdict.locked) {
+      // Root, credentials, downloaded code and the guard's own files never run unasked. Nor does a
+      // call a model already denied, or one whose measured effects are dangerous: onAsk "allow"
+      // lets an unresolved ask run, not a refusal.
+      const measuredDanger = report?.level === "danger";
+      if (config.withoutUi.onAsk === "allow" && !verdict.critical && !verdict.locked && !judgedDenial && !measuredDanger) {
         finish("allow", "no-ui");
         return undefined;
       }
@@ -2323,16 +2576,16 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
 
     counts.asked++;
     // While the config file is ignored every prompt says so, since the defaults decide differently.
-    const explanation = explainHarm !== undefined && explainHarm >= config.context.explainHarmAbove ? await explain(config, subject, ctx.cwd, ctx.modelRegistry as unknown as ChatRegistry, ctx.signal, ctx.model, sessionIdOf(ctx)) : undefined;
+    const explanation = !localContext && explainHarm !== undefined && explainHarm >= config.context.explainHarmAbove ? await explain(config, subject, ctx.cwd, ctx.modelRegistry as unknown as ChatRegistry, ctx.signal, ctx.model, sessionIdOf(ctx)) : undefined;
     const fullText = fullAction(subject, viewFiles);
-    const title = promptTitle({ tool: event.toolName, why: verdict.reason, facts: report?.facts ?? [], scores: promptScores, lancet: promptLancet, opinion: promptOpinion, explanation, action: subject, clipAt: 1200, note: configError });
+    const title = promptTitle({ tool: event.toolName, why: verdict.reason, facts: report?.facts ?? [], scores: promptScores, scoreLabel, lancet: promptLancet, opinion: promptOpinion, explanation, action: subject, clipAt: 1200, note: configError });
     // A change outside the working directory can be allowed for its whole folder, and a command
     // for its pattern, so the next one does not ask again. A folder and the pattern of a command
     // the rules do not know can also be saved to the config file.
     const dir = verdict.dir?.replace(/\\/g, "/").replace(HOME.replace(/\\/g, "/"), "~");
     const covers = dir ? `changes in ${dir}` : verdict.pattern ? `"${verdict.pattern}"` : undefined;
     const byKind = !covers && kindable(verdict);
-    const forSession = covers ? `Allow ${covers} for this session` : byKind ? `Allow "${ruleReason}" for this session (Jev still stops harmful ones)` : piped ? "Allow while unchanged" : "Allow for this session";
+    const forSession = covers ? `Allow ${covers} for this session` : byKind ? `Allow "${ruleReason}" for this session (${scoreLabel} still stops harmful ones)` : piped ? "Allow while unchanged" : "Allow for this session";
     const always = covers && !(verdict.pattern && verdict.fromAsk) ? `Always allow ${covers}` : undefined;
     // an unanswered prompt blocks after a while, so an away session moves on.
     const envWait = Object.entries(config.envAskTimeouts).find(([name]) => process.env[name]);
@@ -2352,9 +2605,10 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     const answer = prompts.then(ask);
     prompts = answer.catch(() => undefined);
     const choice = await answer;
-    // A script that changed while the menu was up is not what the person approved.
-    if ((choice === "Allow once" || choice === forSession || choice === always) && ranScripts.length) {
-      if (analyzeFiles(ranScripts, effectOptions).hash !== scriptsHash) {
+    // A script, source file or dependency that changed while the menu was up is not what the person
+    // approved. Re-read exactly the files the prompt showed, so a changed import is caught too.
+    if ((choice === "Allow once" || choice === forSession || choice === always) && approvedFiles.length) {
+      if (analyzeFiles(approvedFiles, effectOptions).hash !== scriptsHash) {
         ctx.ui.notify("The script changed while you were deciding, so it is reviewed again.", "warning");
         return onToolCall(event, ctx);
       }
@@ -2364,6 +2618,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       if (verdict.dir) allowedPaths.push(verdict.dir);
       else if (verdict.pattern && choice === always) {
         allowPatterns.push(verdict.pattern);
+        rulesVersion++;
         rules = compile();
       } else if (verdict.pattern) {
         picked.push(verdict.pattern);
@@ -2375,7 +2630,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
     }
     if (always !== undefined && choice === always) {
       const error = verdict.dir ? saveToConfig("allowedPaths", dir!) : saveToConfig("allow", verdict.pattern!);
-      if (error) ctx.ui.notify(`pi-automode-classifier: ${error}`, "warning");
+      if (error) ctx.ui.notify(`Pi Veto: ${error}`, "warning");
     }
     if (choice === "Allow once" || wider) {
       finish("allow", "user");
@@ -2398,7 +2653,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
 
   const MODE_TEXT: Record<Mode, string> = {
     safe: "Auto Mode Safe: runs almost everything, and asks you only about what stays unresolved.",
-    autonomous: "Auto Mode Autonomous: never asks. The judges decide; what they will not clear is blocked and listed in /automode blocked.",
+    autonomous: "Auto Mode Autonomous: never asks. The judges decide; what they will not clear is blocked and listed in /veto blocked.",
     yolo: "YOLO: this session's permission guard is off. /mode safe restores it.",
   };
   const parseMode = (word: string): Mode | undefined => (word === "auto" || word === "safe" ? "safe" : word === "autonomous" || word === "auto-autonomous" ? "autonomous" : word === "yolo" ? "yolo" : undefined);
@@ -2435,15 +2690,17 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       }
       if (arg === "trust" || arg.startsWith("trust ")) {
         standing = arg.slice(5).trim();
-        return ctx.ui.notify(standing ? `Jev will read this as your own words for this session: ${standing}` : "Standing statement cleared.", "info");
+        return ctx.ui.notify(standing ? `The context model will read this as your own words for this session: ${standing}` : "Standing statement cleared.", "info");
       }
       if (arg === "on" || arg === "off") setMode(arg === "on" ? (startMode === "yolo" ? "safe" : startMode) : "yolo", ctx);
-      else if (arg && arg !== "status") return ctx.ui.notify("Usage: /automode status | on | off | blocked | trust <text>", "warning");
+      else if (arg && arg !== "status") return ctx.ui.notify("Usage: /veto status | on | off | blocked | trust <text>", "warning");
       const { llm, classifier, command } = config;
       // What a classifier sends to the next decider.
       const passes = (stage: Scorer, i: number) => (i < config.decider.length - 1 ? `; ${config[stage].allowBelow} to ${config[stage].askAbove} goes to the next decider` : "");
       const describe = async (stage: Decider, i: number) => {
-        if (stage === "context") return `context decider ${config.context.provider}/${config.context.model} through Pi (serves the task, named by you, lasting harm, suspicious)`;
+        if (stage === "context") return localContext
+          ? `context decider ${config.context.model} at ${config.context.endpoint} (local System One)`
+          : `context decider ${config.context.provider}/${config.context.model} through Pi (serves the task, named by you, lasting harm, suspicious)`;
         if (stage === "llm") {
           const lists = mergeRules(DEFAULT_RULES, llm.prompt);
           return (
@@ -2468,7 +2725,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
       const headless = config.withoutUi.rules;
       ctx.ui.notify(
         [
-          `pi-automode-classifier: ${MODE_LABEL[mode]}${mode === "yolo" ? " (guard off for this session)" : ""}${standing ? `; your standing statement: ${standing}` : ""}`,
+          `Pi Veto: ${MODE_LABEL[mode]}${mode === "yolo" ? " (guard off for this session)" : ""}${standing ? `; your standing statement: ${standing}` : ""}`,
           where,
           `your rules: ${rules.ui.deny.length} deny, ${rules.ui.ask.length} ask, ${rules.ui.classify.length} classify, ${rules.ui.allow.length} allow; ${allowedPaths.length} allowed paths`,
           `without a UI: asks ${config.withoutUi.onAsk === "allow" ? "run" : "are blocked"}${headless.allow.length || headless.deny.length ? `, plus ${headless.deny.length} deny and ${headless.allow.length} allow rules` : ""}`,
@@ -2483,4 +2740,5 @@ export default function (pi: ExtensionAPI, overrides: Partial<Config> = {}) {
   };
   pi.registerCommand("automode-classifier", guardCommand);
   pi.registerCommand("automode", guardCommand);
+  pi.registerCommand("veto", guardCommand);
 }

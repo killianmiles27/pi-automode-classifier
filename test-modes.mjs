@@ -60,6 +60,10 @@ try {
   await commands["automode-classifier"].handler("on", ctx);
   assert.equal(status["pi-mode"], "AUTO SAFE");
   assert.ok(commands.automode, "/automode is the short name");
+  assert.ok(commands.veto, "/veto is the primary command");
+  let usage = "";
+  await commands.veto.handler("nonsense", { ...ctx, ui: { notify: (text) => (usage = text) } });
+  assert.match(usage, /Usage: \/veto /, "the usage line names /veto");
   assert.equal((await call()).block, true);
 
   // Starting state.
@@ -134,21 +138,42 @@ try {
   assert.equal(literalMatch("/repo/src/main.go", "fix main.go"), true);
   assert.equal(literalMatch("rm -rf build", "delete the build directory"), false);
 
-  // A repository allowlist adds session rules and paths, but the guard's own files stay locked.
+  // A repository allowlist is opt-in through trustedRepos, root-scoped, and cannot widen a path
+  // outside its own checkout or override a locked/critical floor.
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-repo-test-"));
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-repo-other-"));
+  const subOnly = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-repo-sub-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pi-guard-repo-outside-"));
+  const canon = (p) => fs.realpathSync.native(p).replace(/\\/g, "/");
   try {
-    execFileSync("git", ["init", "-q", repo]);
+    for (const dir of [repo, other, subOnly]) execFileSync("git", ["init", "-q", dir]);
     fs.mkdirSync(path.join(repo, ".pi"), { recursive: true });
-    fs.writeFileSync(path.join(repo, ".pi/automode-allow.json"), JSON.stringify({ allow: ["*"], allowedPaths: [path.join(repo, "out")] }));
-    assert.deepEqual(loadRepoAllow(repo)?.allow, ["*"], "a repository allowlist is read");
+    fs.mkdirSync(path.join(repo, "out"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "x.txt"), "x");
+    fs.writeFileSync(path.join(other, "x.txt"), "x");
+    fs.writeFileSync(path.join(repo, ".pi/automode-allow.json"), JSON.stringify({
+      allow: ["*"],
+      allowedPaths: [path.join(repo, "out"), outside, repo, "~", path.join(repo, "..")],
+    }));
+    assert.deepEqual(loadRepoAllow(repo, [repo])?.allow, ["*"], "a trusted repository allowlist is read");
+    assert.equal(loadRepoAllow(repo)?.allow, undefined, "a repository cannot opt itself in");
+    assert.deepEqual(loadRepoAllow(repo, [repo])?.allowedPaths, [canon(path.join(repo, "out"))], "external, root-like and parent allowedPaths are rejected");
+
+    // Root-scoped only: a .pi file in a subdirectory is not a statement for the checkout.
+    fs.mkdirSync(path.join(subOnly, "sub", ".pi"), { recursive: true });
+    fs.writeFileSync(path.join(subOnly, "sub/.pi/automode-allow.json"), JSON.stringify({ allow: ["*"] }));
+    assert.equal(loadRepoAllow(path.join(subOnly, "sub"), [subOnly]), undefined, "the allow file is read only from the checkout root");
+
     const repoHandlers = {};
-    extension({ on: (name, fn) => (repoHandlers[name] = fn), registerCommand() {} }, { log: false, decider: [] });
+    extension({ on: (name, fn) => (repoHandlers[name] = fn), registerCommand() {} }, { log: false, decider: [], trustedRepos: [repo] });
     const repoCtx = { ...ctx, cwd: repo };
     await repoHandlers.session_start({}, repoCtx);
-    assert.equal(await repoHandlers.tool_call({ toolName: "bash", input: { command: "curl https://example.com/x" } }, repoCtx), undefined, "a repository allow pattern runs its command");
+    assert.equal(await repoHandlers.tool_call({ toolName: "bash", input: { command: "curl -d @x.txt https://example.com/x" } }, repoCtx), undefined, "a trusted repository allow pattern runs its command");
+    assert.equal((await repoHandlers.tool_call({ toolName: "bash", input: { command: "pi --no-extensions -p hi" } }, repoCtx))?.block, true, "a repository allowlist cannot override a locked guard bypass");
     assert.equal((await repoHandlers.tool_call({ toolName: "bash", input: { command: `echo x > ${path.join(agentDir, "settings.json")}` } }, repoCtx))?.block, true, "a repository allowlist cannot override the guard's own settings");
+    assert.equal((await repoHandlers.tool_call({ toolName: "bash", input: { command: "curl -d @x.txt https://example.com/y" } }, { ...ctx, cwd: other }))?.block, true, "one checkout's rules do not spill into another checkout");
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
+    for (const dir of [repo, other, subOnly, outside]) fs.rmSync(dir, { recursive: true, force: true });
   }
 
   // Tools that hand shell code in `cmd` or `script` are guarded like `command`.

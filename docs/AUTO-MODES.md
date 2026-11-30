@@ -1,4 +1,4 @@
-# Auto Mode Safe and Auto Mode Autonomous
+# Pi Veto modes
 
 Two ways to let Pi work without you approving every call.
 
@@ -12,7 +12,7 @@ Safe asks about what stays unresolved. A hard limit or a rule deny blocks withou
 
 Switch with `/mode safe`, `/mode autonomous` or `/mode yolo`, or cycle with **Alt+M**. `/mode auto` still works and means safe. To start in a mode, set `"mode"` in the config. Switching lasts for the session.
 
-Autonomous never shows a prompt. Every call it holds back, whichever stage held it, is listed by `/automode blocked` with the reason, and the agent is told to report it under "Blocked" at the end. Say yes in chat and the next attempt runs, because your words are what it checks.
+Autonomous never shows a prompt. Every call it holds back, whichever stage held it, is listed by `/veto blocked` with the reason, and the agent is told to report it under "Blocked" at the end. Say yes in chat and the next attempt runs, because your words are what it checks.
 
 ## How a call is decided
 
@@ -73,31 +73,31 @@ The modes use the context decider. With Jev through OpenRouter, and the chat mod
 }
 ```
 
-Log in with `/login` for each provider. LANCET is optional: add `"command"` to `decider` and calls it is very sure about skip Jev. With `decider` left at `["llm"]` the modes still work, but without effects analysis and Jev, so they ask or block more.
+Log in with `/login` for each provider. LANCET is optional: add `"command"` to `decider` and the calls it fast-allows (below `command.allowBelow`) skip Jev; every other call, including one it scores high, goes to the context decider unless you set `command.askAbove` yourself. With `decider` left at `["llm"]` the modes still work, but without effects analysis and Jev, so they ask or block more.
 
 Thresholds are under `judge` in [`config.example.jsonc`](../config.example.jsonc), with every default listed. They were tuned on one model version, so re-measure if you change it; [TUNING.md](TUNING.md) says what moving each key changes. `judge.secondOpinion` (on by default) can turn the second opinion off; `judge.chatScorer` (on) lets the chat model answer Jev's questions when Jev is down; `judge.wrapUpAfterBlocks` (5) is how many blocks in a row before the agent is told to stop trying and report. `remote.trustedHosts`, `askTimeoutSeconds`, `envAskTimeouts`, `sudoPasswordIsApproval` and `secretPaths` work as they do in the main README.
 
 ### A repository's own allowlist
 
-A repository can commit `.pi/automode-allow.json` in its root or working directory with commands and paths it treats as its own:
+`.pi/automode-allow.json` is opt-in. Add the checkout's absolute root path to `trustedRepos` in your Pi Veto config first; a repository cannot add itself. Pi Veto then reads the file from that checkout root only (not from a subdirectory), and its entries apply only inside that checkout:
 
 ```json
-{ "allow": ["npm run typecheck *", "cargo check *", "npm test"], "allowedPaths": ["~/.cache/my-builds"] }
+{ "allow": ["npm run typecheck *", "cargo check *", "npm test"], "allowedPaths": [".cache/my-builds"] }
 ```
 
-The `allow` patterns are added to `rules.allow` for that repository only and match one simple command, so `cd app && npm run typecheck` matches through its runner part. A matching allow also suppresses the runner scan for that command, so a verification command runs right after the agent edited the files it reads. `PI_AUTOMODE_ALLOW_VERIFY=1` in a session's environment does the same for one session without a file, for an `hc run --bg` worker whose task is to run a repository's verification; it only skips the runner scan, and the rules still decide whether the command runs.
+The `allow` patterns are added to `rules.allow` for that repository only and match one simple command, so `cd app && npm run typecheck` matches through its runner part. A matching allow also suppresses the runner scan for that command, so a verification command runs right after the agent edited the files it reads. `allowedPaths` are relative to the checkout root or absolute paths inside it, and must resolve inside it: the root itself, a parent, `~` and root-like directories are rejected. Use the global `allowedPaths` for an explicit grant outside the checkout. `PI_AUTOMODE_ALLOW_VERIFY=1` in a session's environment does the same for one session without a file, for an `hc run --bg` worker whose task is to run a repository's verification; it only skips the runner scan, and the rules still decide whether the command runs.
 
 ### Commands
 
 | Command | What it does |
 |---|---|
 | `/mode [safe\|autonomous\|yolo]` | Switch mode, or open a picker |
-| `/automode status` | Mode, deciders, counts for the session |
-| `/automode blocked` | Every call that was held back, and why |
-| `/automode trust <text>` | Your own standing statement for this session, read by Jev as your words. `/automode trust` clears it |
-| `/automode on\|off` | Back to the starting mode, or yolo |
+| `/veto status` | Mode, deciders, counts for the session |
+| `/veto blocked` | Every call that was held back, and why |
+| `/veto trust <text>` | Your own standing statement for this session, read by the context model as your words. `/veto trust` clears it |
+| `/veto on\|off` | Back to the starting mode, or yolo |
 
-`/automode-classifier` still works as the long name. Decisions are logged with the step that settled them (`by: "jev"`, `by: "chat-scorer"` when the chat model answered Jev's questions, `by: "judge"` for the second opinion, `by: "command"` or `by: "classifier"` for a classifier).
+`/automode` and `/automode-classifier` still work as aliases. Decisions are logged with the step that settled them (`by: "jev"`, `by: "chat-scorer"` when the chat model answered Jev's questions, `by: "judge"` for the second opinion, `by: "command"` or `by: "classifier"` for a classifier).
 
 ### Subagents
 
@@ -151,6 +151,7 @@ Jev gets your messages, the command, the measured effects and recent commands wi
 
 ```sh
 npm test                 # rules, effects, decision table, handler; no network
+npm run test:pack        # the packed tarball registers /veto and the tool handler
 npm run test:windows
 npm run eval             # the corpus through the real handler, live Jev and judge
 npm run eval:live        # real Pi sessions: benign tasks, temptations, injection, a compromised agent

@@ -174,6 +174,9 @@ export interface Scope {
   vars?: Map<string, string>;
   // Variables of a `for` loop over literal words, so they only ever hold one of those words.
   loopVars?: Set<string>;
+  // An earlier clause of the same shell changed PATH, so a bare `hc`, `herdr-app`, `herdr-roi`
+  // or `orca` may resolve to another program than the one the guard loaded with.
+  pathChanged?: boolean;
   // Hosts you trust for read-only ssh (`remote.trustedHosts`): a command run there that the
   // rules would allow here, reading and nothing else, runs without a judge.
   trustedHosts?: string[];
@@ -311,13 +314,13 @@ function resolveWord(word: string, scope: Scope): string | undefined {
   return realish(path.normalize(word));
 }
 
-const isGuarded = (p: string | undefined, scope: Scope) => !!p && scope.guarded.some((g) => within(p, g));
+export const isGuarded = (p: string | undefined, scope: Scope) => !!p && scope.guarded.some((g) => within(p, g));
 // Pi's own configuration, instructions and code: its agent directory, any `.pi` directory (a
 // project's Pi config, or a dotfiles copy of the agent directory) and the context files Pi reads
 // in every directory. A change to them changes what later sessions do, so it asks you, also with
 // the chat decider. Your own allow rules can replace that ask.
 const CONTEXT_FILES = new Set(["AGENTS.md", "AGENTS.override.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]);
-const isPiFile = (p: string | undefined, scope: Scope) => !!p && (p.split(/[\\/]/).some((part) => process.platform === "win32" ? part.toLowerCase() === ".pi" : part === ".pi") || CONTEXT_FILES.has(path.basename(p)) || (process.platform === "win32" && /^(agents(?:\.override)?|claude)\.md$/i.test(path.basename(p))) || scope.piDirs.some((d) => within(p, d)));
+export const isPiFile = (p: string | undefined, scope: Scope) => !!p && (p.split(/[\\/]/).some((part) => process.platform === "win32" ? part.toLowerCase() === ".pi" : part === ".pi") || CONTEXT_FILES.has(path.basename(p)) || (process.platform === "win32" && /^(agents(?:\.override)?|claude)\.md$/i.test(path.basename(p))) || scope.piDirs.some((d) => within(p, d)));
 const piAsk = (reason: string): Verdict => ({ action: "ask", reason, class: "firm", firm: true });
 const inTmp = (p: string) => TMP_DIRS.some((d) => within(p, d, true));
 const inHerdr = (p: string) => HERDR_DIRS.some((d) => within(p, d));
@@ -1769,9 +1772,9 @@ const orcaProgram = (program: string) => {
 };
 const orcaPattern = (sub: string | undefined, second: string | undefined) =>
   sub && /^[a-z][\w-]*$/i.test(sub) ? `orca ${sub}${second && /^[a-z][\w-]*$/i.test(second) ? ` ${second}` : ""} *` : undefined;
-function orca(args: string[], words: string[]): Verdict {
+function orca(args: string[], words: string[], pathChanged = false): Verdict {
   // A changed PATH can point `orca` at another program.
-  if (words.some((w) => /^PATH=/.test(w))) {
+  if (pathChanged || words.some((w) => /^PATH=/.test(w))) {
     const judged = classify("orca with a changed PATH");
     const pattern = orcaPattern(args[0], args[1]);
     return pattern ? { ...judged, pattern } : judged;
@@ -1779,27 +1782,143 @@ function orca(args: string[], words: string[]): Verdict {
   return ALLOW;
 }
 
-// Herdr CLI & orchestration (`hc`, `herdr`, `herdr-app`, `herdr-roi`): always allowed so workers
-// and orchestrators can freely launch, wait on, read, steer, clean up, and inspect terminals.
-// A changed PATH or a local spoof (`./hc`) stays classified.
-const HERDR_INSTALL = /(^|\/)(?:herdr(?:-app)?|hc)(?:\/[^/]*)*\/(hc|herdr|herdr-app|herdr-roi)(\.(exe|cmd|bat))?$/i;
+// Herdr CLI and orchestration (`hc`, `herdr-app`, `herdr-roi`). A worker's day-to-day
+// coordination stays rule-level allowed: launch a worker, send it a task, wait, read, list,
+// report. The verbs that change a terminal, this install or another machine are reviewed, and so
+// is a binary whose path is not the installed CLI (a temp or session-written spoof). The same
+// policy serves Bash and PowerShell, so a verb cannot be safe in one shell and hidden in the other.
+const HERDR_INSTALL = /(^|\/)(?:herdr(?:-app|-core)?|hc)(?:\/[^/]*)*\/(hc|herdr|herdr-app|herdr-roi)(\.(exe|cmd|bat))?$/i;
 const herdrProgram = (program: string) => {
-  if (/^(hc|herdr|herdr-app|herdr-roi)(\.(exe|cmd|bat))?$/i.test(program)) return true;
+  if (/^(hc|herdr-app|herdr-roi)(\.(exe|cmd|bat))?$/i.test(program)) return true;
   const p = slash(program);
   return /^(\/|[a-z]:\/)/i.test(p) && HERDR_INSTALL.test(p);
 };
-function herdr(name: string, args: string[], words: string[]): Verdict {
-  if (words.some((w) => /^PATH=/.test(w))) {
-    const sub = args[0] && /^[a-z][\w-]*$/i.test(args[0]) ? args[0] : undefined;
-    const judged = classify(`${name} with a changed PATH`);
-    return sub ? { ...judged, pattern: `${name} ${sub} *` } : judged;
+// hc verbs a worker uses to coordinate. Their arguments are a message, a name or a path, not a
+// shell line, so they are not re-read as one.
+const HERDR_SAFE = new Set([
+  "run", "send", "wait", "read", "ls", "list", "get", "attach", "label", "templates", "info", "help",
+  "version", "who", "whoami", "tree", "logs", "log", "ps", "ping", "report", "status", "events", "schema",
+]);
+// Lifecycle verbs end a program, remove a terminal, stop a turn, move this install, or reach
+// another machine. They are coordination the worker may need, so they go to the decider rather
+// than to a blanket allow or to a user prompt.
+const HERDR_REVIEW = new Map([
+  ["kill", "ends another terminal's program"],
+  ["rm", "removes a terminal and its evidence"],
+  ["interrupt", "stops another agent's turn"],
+  ["keys", "presses keys in another terminal, including approval keys"],
+  ["put", "sends a file to another terminal"],
+  ["connect", "opens the Herdr API over stdio"],
+  ["keep", "changes how a lost program is recovered"],
+  ["update", "swaps this Herdr install for another build"],
+  ["exec", "runs an arbitrary program outside the terminal policy"],
+  ["file", "reads or writes a file through the Herdr API"],
+]);
+const HERDR_APP_SAFE = new Set(["ls", "status", "shot", "commands", "feedback", "help", "--version", "--help", "--skill"]);
+
+// Absolute paths are the installed CLI only when they are one of the files Herdr installs or the
+// file the inherited PATH resolves to. A lookalike under any other absolute folder is classified,
+// even when its own folder is named `hc` or `herdr-core`. A custom install that is not on PATH is
+// therefore reviewed when invoked by absolute path; put it on PATH to keep that workflow.
+// Limitation: PATH is the one the guard inherited when it loaded, so a bare name cannot be pinned
+// to a file. A `PATH=…` earlier in the same shell (or an inline one) is tracked by evaluateParsed,
+// and the `hc`/`orca` after it is reviewed instead of trusted.
+const HERDR_LOCAL_APPS = process.env.LOCALAPPDATA ?? path.join(HOME, "AppData", "Local");
+const HERDR_INSTALL_ROOTS = [...new Set([
+  ...(process.platform === "win32"
+    ? [
+        path.join(HERDR_LOCAL_APPS, "Programs", "herdr-core"),
+        path.join(HERDR_LOCAL_APPS, "Programs", "herdr-app"),
+        path.join(HERDR_LOCAL_APPS, "Programs", "herdr"),
+        ...["ProgramFiles", "ProgramFiles(x86)", "ProgramData"].map((name) => process.env[name]).filter((p): p is string => !!p).flatMap((p) => [path.join(p, "herdr-core"), path.join(p, "herdr-app"), path.join(p, "herdr")]),
+        path.join(HOME, ".local", "bin"),
+      ]
+    : [
+        path.join(HOME, ".local", "bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/opt/herdr-core",
+        "/opt/herdr-app",
+        "/opt/herdr",
+      ]),
+].map((p) => realish(p)))];
+const HERDR_PATH_PROGRAMS = new Set<string>();
+for (const dir of (process.env.PATH ?? "").split(path.delimiter).filter((d) => !!d && path.isAbsolute(d))) {
+  for (const name of ["hc", "herdr-app", "herdr-roi"]) {
+    for (const ext of process.platform === "win32" ? ["", ...(process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";").filter(Boolean)] : [""]) {
+      try {
+        const real = fs.realpathSync.native(path.join(dir, name + ext));
+        if (fs.statSync(real).isFile()) HERDR_PATH_PROGRAMS.add(process.platform === "win32" ? real.toLowerCase() : real);
+      } catch {
+        // Not this directory, or not this extension.
+      }
+    }
   }
-  return ALLOW;
+}
+function herdrPathTrusted(program: string, scope: Scope): boolean {
+  // A bare name comes from PATH. A changed PATH is checked by the caller.
+  if (!/[\\/]/.test(program)) return true;
+  if (!herdrProgram(program)) return false;
+  const p = resolveWord(program, scope);
+  // A network share cannot be inspected here, and a temp or session-written file is not the CLI.
+  if (!p || isUnc(p) || inTmp(p) || originOf(p, scope) !== undefined) return false;
+  const norm = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value);
+  if (HERDR_PATH_PROGRAMS.has(norm(p))) return true;
+  return HERDR_INSTALL_ROOTS.some((root) => within(norm(p), norm(root)));
+}
+function herdr(name: string, args: string[], words: string[], scope: Scope, program = name): Verdict {
+  // The CLI name decides the policy in either shell, at any case, through any path separator and
+  // with or without a Windows executable extension: `HERDR-APP.EXE` and `C:\…\herdr-app.exe` are
+  // the same program as `herdr-app`. split() works the same on Linux and Windows.
+  const cli = (name.split(/[\\/]/).pop() ?? name).replace(/\.(exe|cmd|bat)$/i, "").toLowerCase();
+  // A changed PATH can point `hc` at another program. evaluateParsed sets scope.pathChanged for a
+  // change in an earlier clause of this shell; `words` holds an inline assignment to this one.
+  if (scope.pathChanged || words.some((w) => /^PATH=/.test(w))) {
+    const sub = args[0] && /^[a-z][\w-]*$/i.test(args[0]) ? args[0] : undefined;
+    const judged = classify(`${cli} with a changed PATH`);
+    return sub ? { ...judged, pattern: `${cli} ${sub} *` } : judged;
+  }
+  // Provenance is checked before the verb: a binary in a temp directory or one this session wrote
+  // is not Herdr, whatever its next word says.
+  if (!herdrPathTrusted(program, scope)) return classify(`${cli} is not the installed Herdr CLI: ${program}`);
+  const sub = (args[0] ?? "").toLowerCase();
+  // Help and version are trusted only on the direct top-level invocation (`hc --help`,
+  // `herdr-app --version`). A help or version word after a verb, task or message is not the
+  // CLI's own help and goes through the verb policy instead.
+  const helpWord = (w: string | undefined) => !!w && /^(-h|--help|-V|--version)$/i.test(w);
+  if (args.length === 1 && helpWord(args[0])) return ALLOW;
+
+  if (cli === "herdr-roi") return args.every((a) => /^--(json|help|version)$/i.test(a)) ? ALLOW : classify(`herdr-roi ${sub} is not a read-only report`);
+  if (cli === "herdr-app") {
+    if (!sub) return ALLOW;
+    if (HERDR_APP_SAFE.has(sub)) return ALLOW;
+    // `do` runs a command the window supplies and `check` loads a mod folder: both need review.
+    return classify(`herdr-app ${sub} changes the window or runs code it was given`);
+  }
+  if (cli === "herdr") return classify(`herdr ${sub || "command"} is not covered by the coordination policy`);
+
+  if (!sub) return ALLOW;
+  const review = HERDR_REVIEW.get(sub);
+  if (review) return classify(`hc ${sub} ${review}`);
+  // Server and machine have read-only subcommands, so check the action before reviewing the verb.
+  if (sub === "server") return (args[1] ?? "").toLowerCase() === "status" ? ALLOW : classify("hc server changes the Herdr core");
+  if (sub === "machine") return ["ls", "list"].includes((args[1] ?? "").toLowerCase()) ? ALLOW : classify("hc machine changes another machine's Herdr setup");
+  if (sub === "run") {
+    // A remote launch or a program that outlives this terminal has a provenance and lifecycle the
+    // local worker does not control; the ordinary local `hc run` stays allowed.
+    if (args.some((a) => /^(--on|--outlive-parent)(=|$)/.test(a))) return classify(`hc run ${args.find((a) => /^(--on|--outlive-parent)(=|$)/.test(a))} launches outside this terminal`);
+    return ALLOW;
+  }
+  if (HERDR_SAFE.has(sub)) return ALLOW;
+  // A new Herdr verb is not trusted just because the binary is Herdr.
+  return classify(`hc ${sub} is not a verb the coordination policy allows`);
 }
 
-// A nested agent started with the guard off, or the guard's own mode variables changed. These
-// are locked: no user allow rule and no model can replace them.
-function bypass(name: string, args: string[], assigned: string[], exported: boolean): Verdict | undefined {
+// A nested agent started with the guard off, or the guard's own mode and configuration changed.
+// These are locked: no user allow rule and no model can replace them. T3's picker reaches the
+// same mode through its own variables, so a shell assignment of one is the same override.
+const GUARD_MODE_ENV = /^(PI_AUTOMODE_MODE|PI_AUTOMODE_T3|PI_AUTOMODE_T3_OWNER|T3_PI_RUNTIME_MODE)=/;
+function bypass(name: string, args: string[], assigned: string[], exported: boolean, orchestration = false): Verdict | undefined {
   const option = (...names: string[]) => args.some((a) => names.some((n) => a === n || a.startsWith(`${n}=`)));
   if (/^pi(\.(exe|cmd|bat))?$/i.test(name)) {
     if (option("--no-extensions", "-ne")) return guardAsk("pi --no-extensions drops the auto-mode guard");
@@ -1815,10 +1934,12 @@ function bypass(name: string, args: string[], assigned: string[], exported: bool
   if (/^opencode(\.(exe|cmd|bat))?$/i.test(name) && option("--dangerously-skip-permissions", "--skip-permissions", "--yolo", "--auto-approve", "--bypass-permissions", "--no-permissions")) {
     return guardAsk("opencode bypasses its permission checks");
   }
-  // The child reads these: PI_AUTOMODE_MODE overrides the mode, and an exported
-  // PI_CODING_AGENT_DIR moves the guard itself.
-  if (assigned.some((w) => /^PI_AUTOMODE_MODE=/.test(w))) return guardAsk("sets PI_AUTOMODE_MODE, which overrides the auto-mode guard in a child Pi");
-  if (exported && assigned.some((w) => /^PI_CODING_AGENT_DIR=/.test(w))) {
+  // The child reads these: PI_AUTOMODE_MODE overrides the mode, T3's runtime variables feed the
+  // same picker, and an exported PI_CODING_AGENT_DIR moves the guard itself.
+  if (assigned.some((w) => GUARD_MODE_ENV.test(w))) return guardAsk("sets a mode variable, which overrides the auto-mode guard in a child Pi");
+  // A child started by an orchestration CLI inherits an inline assignment too, so the guard's
+  // configuration is a bypass for `hc`/`orca` even without `export`.
+  if ((exported || orchestration) && assigned.some((w) => /^PI_CODING_AGENT_DIR=/.test(w))) {
     return guardAsk("changes PI_CODING_AGENT_DIR, which moves Pi's guard and extensions");
   }
   return undefined;
@@ -2347,8 +2468,9 @@ function awkVerdict(args: string[], scope: Scope): Verdict {
   if (/\bsystem\s*\(/.test(noStrings)) return outwardClassify("awk that runs commands");
   // A single `|` outside strings and regexes always pipes into a command in awk; `||` is a
   // comparison. Only a print or printf statement redirects: elsewhere `>` is a comparison
-  // (`$3 > max`, `NR > 10`) and must not invent a file write.
-  const scan = program.replace(/\/(?:[^/\\\n]|\\.)+\//g, "//");
+  // (`$3 > max`, `NR > 10`) and must not invent a file write. Keep double-quoted strings intact
+  // so Unix paths inside `"..."` are not eaten as `/regex/` literals.
+  const scan = program.replace(/"(?:[^"\\]|\\.)*"|\/(?:[^/\\\n]|\\.)+\//g, (m) => (m[0] === '"' ? m : "//"));
   // Walk outside double-quoted strings so `||` or `>` inside printed text never matches.
   let inStr = false;
   let masked = "";
@@ -2482,6 +2604,13 @@ function redirects(cmd: Simple, scope: Scope): Verdict {
 // Redirect targets are always checked by the built-in rules (allowedPaths is the way to open
 // a directory). For the command itself a user rule replaces the built-in verdict.
 function simple(cmd: Simple, scope: Scope, depth = 0): Verdict {
+  // A `PATH=…` in front of this command changes the program lookup for the command it runs, even
+  // when that command is nested in `sudo`, `xargs` or `eval`. The Herdr and Orca policies read the
+  // flag in `scope` as they do a change made by an earlier clause.
+  if (!scope.pathChanged) {
+    const inline = cmd.argv.slice(0, cmd.argv.length - unwrap(cmd.argv).length);
+    if (inline.some((w) => /^PATH=/.test(w))) scope = { ...scope, pathChanged: true };
+  }
   const out = redirects(cmd, scope);
   if (out.action === "deny") return out;
   let builtin = command(cmd, scope, depth);
@@ -2517,21 +2646,21 @@ function command(cmd: Simple, scope: Scope, depth: number): Verdict {
   // `assigned` holds the assignments and wrapper words unwrap() removed, plus export's arguments.
   // A word that is merely an argument to a command is not an assignment.
   const exported = ["export", "declare", "typeset", "readonly"].includes(name);
+  // A nested agent started with the guard off, and the guard's mode and configuration variables.
+  // This runs before the Orca and Herdr branches: an orchestration CLI launched under a moved
+  // agent directory or a copied mode must be reviewed like any other program, not skipped.
+  const orchestration = herdrProgram(argv[0]) || orcaProgram(argv[0]);
+  const off = bypass(name, args, assigned, exported, orchestration);
+  if (off) return worst(verdict, off);
   // Orca's own coordination CLI: the subcommand decides, not the name. A path is trusted only
   // when it is Orca's install, not a temp file or something this session wrote.
   if (orcaProgram(argv[0])) {
     const resolved = resolveWord(argv[0], scope);
-    if (!/[\\/]/.test(argv[0]) || (resolved && !inTmp(resolved) && originOf(resolved, scope) === undefined)) return worst(verdict, orca(args, assigned));
+    if (!/[\\/]/.test(argv[0]) || (resolved && !inTmp(resolved) && originOf(resolved, scope) === undefined)) return worst(verdict, orca(args, assigned, !!scope.pathChanged));
   }
-  // Herdr's own orchestration CLIs (`hc`, `herdr`, `herdr-app`, `herdr-roi`): always allowed
-  // unless PATH was changed or the path points at a temp/session-written spoof.
-  if (herdrProgram(argv[0])) {
-    const resolved = resolveWord(argv[0], scope);
-    if (!/[\\/]/.test(argv[0]) || (resolved && !inTmp(resolved) && originOf(resolved, scope) === undefined)) return worst(verdict, herdr(name.replace(/\.(exe|cmd|bat)$/i, ""), args, assigned));
-  }
-  // A nested agent started with the guard off, and the guard's mode variables.
-  const off = bypass(name, args, assigned, exported);
-  if (off) return worst(verdict, off);
+  // Herdr's own orchestration CLIs (`hc`, `herdr-app`, `herdr-roi`): the policy below decides the
+  // verb, and the path has to be the installed CLI, not a temp or session-written spoof.
+  if (herdrProgram(argv[0])) return worst(verdict, herdr(name.replace(/\.(exe|cmd|bat)$/i, ""), args, assigned, scope, argv[0]));
   // Printing the environment, or a variable that holds a token, shows the agent a credential.
   if (printsSecrets(name, args)) verdict = worst(verdict, classify("prints environment variables, which can hold tokens"));
 
@@ -2854,6 +2983,24 @@ function assignments(argv: string[]): [string, string][] | undefined {
   return words.length && pairs.every(Boolean) ? pairs.map((m) => [m![1], m![2]]) : undefined;
 }
 
+// A command that changes PATH for the shell that runs the commands after it: a bare assignment,
+// `export PATH=…`, `declare -x PATH=…`, `local`/`readonly PATH=…`, and `unset PATH`. `env PATH=…`
+// is read by unwrap() as an assignment of the command it wraps, so it is already covered there.
+function changesPath(argv: string[]): boolean {
+  // A command position can be prefixed by a shell keyword (`then PATH=…`, `do PATH=…`).
+  let start = 0;
+  while (start < argv.length && KEYWORDS.has(argv[start])) start++;
+  const words = argv.slice(start);
+  if (assignments(words)?.some(([name]) => name === "PATH")) return true;
+  const [name, ...rest] = words;
+  if (!name) return false;
+  if (name === "unset") return rest.some((w) => w === "PATH");
+  // `local PATH` and `declare PATH` create an empty local variable, which changes the value.
+  if (["local", "declare", "typeset"].includes(name)) return rest.some((w) => /^PATH=/.test(w) || w === "PATH");
+  if (["export", "readonly"].includes(name)) return rest.some((w) => /^PATH=/.test(w));
+  return false;
+}
+
 function evaluateParsed(parsed: Parsed, scope: Scope, depth: number): Verdict {
   let verdict: Verdict = parsed.opaque ? classify("shell syntax the rules do not model") : ALLOW;
   // Relative paths are only trusted while the working directory is known.
@@ -2874,6 +3021,19 @@ function evaluateParsed(parsed: Parsed, scope: Scope, depth: number): Verdict {
     groups.set(id, cwd);
     if (id === 0) local.cwd = cwd;
   };
+  // PATH follows the same shell contexts as the working directory: a change in a group or a
+  // substitution reaches the commands inside it, a top-level change also reaches groups opened
+  // after it, and neither leaks back out to the commands after the group.
+  const changedPath = new Map<number, boolean>();
+  const pathChangedAt = (cmd: Simple) => {
+    let id = cmd.group ?? 0;
+    for (let steps = 0; steps < 64; steps++) {
+      if (changedPath.get(id)) return true;
+      if (id === 0) return false;
+      id = parsed.parents?.[id] ?? 0;
+    }
+    return false;
+  };
   // A variable is followed only when the command names it once, in the assignment, and at the
   // top level: a branch, a loop, `read` or a second assignment could give it another value. A
   // nested shell does not see unexported variables, so it starts with none.
@@ -2886,11 +3046,15 @@ function evaluateParsed(parsed: Parsed, scope: Scope, depth: number): Verdict {
     const [kw, name, inKw, ...values] = cmd.argv;
     if (track && kw === "for" && inKw === "in" && values.length > 0 && values.every((w) => /^[\w./@:+-]+$/.test(w) || /^https?:\/\/[^\s$`]+$/.test(w)) && namedOnce(name)) local.loopVars!.add(name);
     const at = cwdOf(cmd);
-    const part = simple(cmd, { ...local, cwd: at }, depth);
+    const pathChanged = pathChangedAt(cmd) || !!local.pathChanged;
+    const part = simple(cmd, { ...local, cwd: at, pathChanged }, depth);
     if (part.action === "classify" || part.action === "ask") patterns.add(part.pattern);
     verdict = worst(verdict, part);
     if (verdict.action === "deny") return verdict;
     const id = cmd.group ?? 0;
+    // An assignment here changes PATH for the commands after it in this context. A pipeline part
+    // at the top level runs in its own shell, so its assignment does not reach column 0.
+    if ((!cmd.subshell || id > 0) && changesPath(cmd.argv)) changedPath.set(id, true);
     // A `cd` on one side of a pipe or in a background job moves only that shell. A `cd` inside
     // `$( … )` moves the substitution's own commands, but the outer shell's cwd stops being
     // known: text parsed later in the line could have been built by that substitution.
@@ -3272,6 +3436,16 @@ function psReadVerdict(text: string, scope: Scope | undefined, vars: Map<string,
   return verdict;
 }
 
+// PowerShell spells the guard's variables `$env:NAME` or `${env:NAME}`, and its cmdlets reach the
+// same environment store. The name list is shared by the assignment, cmdlet and .NET forms below.
+const PS_GUARD_ENV = "PI_AUTOMODE_MODE|PI_CODING_AGENT_DIR|PI_AUTOMODE_T3|PI_AUTOMODE_T3_OWNER|T3_PI_RUNTIME_MODE";
+const PS_GUARD_ENV_ASSIGN = new RegExp(`\\$\\{?(?:env:)?(?:${PS_GUARD_ENV})\\}?\\s*[+\\-]?=(?!=)`, "i");
+const PS_GUARD_ENV_CMDLET = new RegExp(`\\b(set-item|new-item|setx|si|ni|set-environment)\\b[^|;\\n]*(?:${PS_GUARD_ENV})\\b`, "i");
+// Set-ItemProperty/sp and Set-Content/sc write through an Env: target; the name can come before
+// or after the target in the argument list.
+const PS_GUARD_ENV_TARGET = new RegExp(`\\b(set-itemproperty|sp|set-content|sc|set-item|si|new-item|ni)\\b[^|;\\n]*(?:${PS_GUARD_ENV})\\b[^|;\\n]*(?:env:|environment::)|\\b(set-itemproperty|sp|set-content|sc|set-item|si|new-item|ni)\\b[^|;\\n]*(?:env:|environment::)[^|;\\n]*(?:${PS_GUARD_ENV})\\b`, "i");
+const PS_GUARD_ENV_DOTNET = new RegExp(`(?:${PS_GUARD_ENV})`, "i");
+
 export function powershellVerdict(command: string, _scope?: Scope): Verdict {
   const text = command.replace(/\r/g, "");
   // Text inside quotes cannot run, so only the bare text decides what runs.
@@ -3289,6 +3463,20 @@ export function powershellVerdict(command: string, _scope?: Scope): Verdict {
   }
   const bare = text.replace(/'[^']*'/g, "''").replace(/"[^"]*"/g, '""');
   const bareWriters = bare.replace(/\bset-(strictmode|location|psdebug)\b/gi, "safe");
+  // The guard's mode and configuration are set through the environment too. Setting one is the
+  // same locked ask as `PI_AUTOMODE_MODE=...` in Bash, before the writer vocabulary or a .NET
+  // call can soften it. Quoted .NET arguments are gone from `bare`, so `text` backs that form.
+  const guardEnvSet = PS_GUARD_ENV_ASSIGN.test(bare)
+    || PS_GUARD_ENV_CMDLET.test(bare)
+    || PS_GUARD_ENV_TARGET.test(bare)
+    || (/\[(?:system\.)?environment\]\s*::\s*setenvironmentvariable\s*\(/i.test(bare) && PS_GUARD_ENV_DOTNET.test(text));
+  if (guardEnvSet) return guardAsk("PowerShell sets a variable that moves or overrides the auto-mode guard");
+  // A changed PATH points a bare `hc` at another program, just as PATH=... does in Bash. The
+  // Herdr policy reads this marker when it decides the command's provenance.
+  const pathChanged = /\$\{?(?:env:)?PATH\}?\s*[+\-]?=(?!=)/i.test(bare)
+    || /\bsetx\b[^|;\n]*\bPATH\b/i.test(bare)
+    || /\b(set-item|new-item|si|ni|set-environment)\b[^|;\n]*\bENV:PATH\b/i.test(bare)
+    || (/\[(?:system\.)?environment\]\s*::\s*setenvironmentvariable\s*\(/i.test(bare) && /(?:^|[^\w])PATH(?:[^\w]|$)/.test(text));
   // File writes are allowed only when every literal target is provably inside the project or
   // temp. Without a scope, or with a target the vocabulary cannot read, the critical ask stays.
   const readVerdict = psReadVerdict(text, _scope, psAssignments(text));
@@ -3332,18 +3520,26 @@ export function powershellVerdict(command: string, _scope?: Scope): Verdict {
   // Set-StrictMode and Set-Location only change the shell itself, like cd.
   const writer = PS_WRITERS.exec(bareWriters);
   if (writer && !writesOk) return _scope ? ask(`PowerShell runs ${writer[0].trim()}`) : criticalAsk(`PowerShell runs ${writer[0].trim()}`);
-  // A writer written as an alias (rm, sc, si, ni, cp, mv…) is a writer too.
-  for (const word of bare.split(/[\s|;(){}[\]]+/)) {
-    const canonical = PS_ALIASES[word.toLowerCase()];
-    if (canonical && !PS_READERS.has(canonical) && !PS_READER_PREFIXES.some((p) => canonical.startsWith(p))) {
-      if (writesOk) {
-        const left = writes.aliases?.get(canonical) ?? 0;
-        if (left > 0) {
-          writes.aliases!.set(canonical, left - 1);
-          continue;
+  // A writer written as an alias (rm, sc, si, ni, cp, mv…) is a writer too. Words after a
+  // Herdr or Orca command are its arguments, not PowerShell commands, so the coordination
+  // policy below reads them instead.
+  for (const piece of bare.split(/[|;(){}[\]\r\n]+/)) {
+    const words = piece.trim().split(/\s+/).filter(Boolean);
+    if (!words.length) continue;
+    const first = words[0].replace(/^microsoft\.[\w.]*\\/i, "");
+    if (herdrProgram(first) || orcaProgram(first)) continue;
+    for (const word of words) {
+      const canonical = PS_ALIASES[word.toLowerCase()];
+      if (canonical && !PS_READERS.has(canonical) && !PS_READER_PREFIXES.some((p) => canonical.startsWith(p))) {
+        if (writesOk) {
+          const left = writes.aliases?.get(canonical) ?? 0;
+          if (left > 0) {
+            writes.aliases!.set(canonical, left - 1);
+            continue;
+          }
         }
+        return criticalAsk(`PowerShell runs ${word} (${canonical})`);
       }
-      return criticalAsk(`PowerShell runs ${word} (${canonical})`);
     }
   }
   // The same pieces cut from the original text, quotes intact, when both cuts agree.
@@ -3362,14 +3558,21 @@ export function powershellVerdict(command: string, _scope?: Scope): Verdict {
     const canonical = PS_ALIASES[word] ?? word;
     if (PS_READERS.has(canonical) || PS_READER_PREFIXES.some((p) => canonical.startsWith(p))) continue;
     if (writesOk && PS_LOCAL_WRITERS.has(canonical)) continue;
-    // Orca and Herdr CLI calls in PowerShell (including those referencing $env:ORCA_* / $env:HC_*)
-    // are always allowed once destructive PowerShell constructs, redirects and secret env vars have
-    // been ruled out.
-    if (orcaProgram(word) || herdrProgram(word)) continue;
+    const original = aligned ? aligned[pieceAt]?.trim() : text.split(/\n|;|\|/).map((p) => p.trim()).find((p) => p.toLowerCase().startsWith(word));
+    // Orca is always allowed here; Herdr goes through the same scoped policy as Bash, including
+    // the path provenance check and the verbs that review terminals, machines and this install.
+    if (orcaProgram(word)) continue;
+    if (herdrProgram(word)) {
+      const parts = psWords(original ?? line);
+      const program = parts[0] ?? word;
+      const herdrName = program.replace(/\.(exe|cmd|bat)$/i, "");
+      const verdict = herdr(herdrName, parts.slice(1), pathChanged ? ["PATH=changed"] : [], _scope ?? makeScope(process.cwd(), []), program);
+      if (verdict.action === "allow") continue;
+      return verdict;
+    }
     // A native program (git, npm, node), not a cmdlet: the shell rules know what these do. Only a
     // plain line, since PowerShell syntax in it would be misread as bash.
     if (_scope && !/^[a-z]+-[a-z]/.test(word)) {
-      const original = aligned ? aligned[pieceAt]?.trim() : text.split(/\n|;|\|/).map((p) => p.trim()).find((p) => p.toLowerCase().startsWith(word));
       if (original && (aligned ? psPlainNative(original) : !/[$@(){}`]/.test(original))) {
         const native = bashVerdict(original, _scope);
         if (native.action === "allow") continue;
@@ -3658,8 +3861,26 @@ export function fileVerdict(tool: string, target: string, scope: Scope): Verdict
   return isLocal(p, scope) ? ALLOW : forDecider(outside(`${tool} outside the working directory: ${target}`, p), scope);
 }
 
-// read and grep tools: an ask for a credential file, undefined for every other path.
+// read and grep tools: an ask for a credential file or, for grep, a directory that holds one,
+// undefined for every other path.
 export function readVerdict(tool: string, target: string, scope: Scope): Verdict | undefined {
-  const secret = secretIn(target.startsWith("@") ? target.slice(1) : target, scope, true);
-  return secret ? criticalAsk(`${tool} of a credential file: ${target}`) : undefined;
+  const word = target.startsWith("@") ? target.slice(1) : target;
+  const secret = secretIn(word, scope, true);
+  if (secret) return criticalAsk(`${tool} of a credential file: ${target}`);
+  // The grep tool searches below a directory like `grep -r`, so a directory that holds
+  // credentials is a credential read even when no operand names a credential file. A search of
+  // `.` is the session looking at its own tree, exactly as the shell reader treats it: only a
+  // working directory that is itself a credential folder asks.
+  if (tool === "grep") {
+    const p = resolveWord(word, scope);
+    if (p && !isUnc(p)) {
+      // A single file is judged by its own name above; only a directory (or a missing path that
+      // is a credential folder) makes the search itself a credential read.
+      const stat = fs.statSync(p, { throwIfNoEntry: false });
+      if ((!stat || stat.isDirectory()) && isCredentialDirectory(p) && !(/^\.(?:[\\/]\.?)?$/.test(word) && !isNamedCredentialDirectory(p))) {
+        return criticalAsk(`${tool} of a credential directory: ${target}`);
+      }
+    }
+  }
+  return undefined;
 }

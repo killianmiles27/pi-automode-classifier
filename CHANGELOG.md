@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0
+
+Pi Veto: the package is `pi-veto` and `/veto` is the command. `/automode` and `/automode-classifier` remain aliases, and the configuration path, log path, `.pi/automode-allow.json`, and `PI_AUTOMODE_*` environment variables are unchanged.
+
+- **Pi Veto rename.** The status bar, prompts, messages, docs, and the packed package name use Pi Veto. `/veto status|on|off|blocked|trust` is the documented command; the old names still work. The prompt and deny text names the configured context model instead of assuming Jev.
+- **Breaking: `.pi/automode-allow.json` is opt-in and checkout-scoped.** A repository's permission file is read only from the checkout root, and only when that root is listed in `trustedRepos` in your own config. A repository cannot add itself. `allowedPaths` in that file must resolve inside the checkout: the root, its parents, `~`, and root-like directories are rejected. The rules still cannot override a built-in deny, the guard's own locked files, or the prompt for guarded paths.
+- **Breaking: local `context.endpoint` is limited to loopback.** A local decision model must be an `http://127.0.0.1:<port>` or `http://[::1]:<port>` endpoint with an explicit port, is sent to `/v1/systemone`, and must answer with the configured `context.model` alias. With a local endpoint, `decider` must be `["context"]` or `["command", "context"]`; an invalid or legacy config that selects one falls back to the built-in rules with no decider until it is updated.
+- **Scorer chain order is honored.** In a `[command, context]` chain, LANCET fast-allows below `command.allowBelow` and hands every other call to the context decider; the default `command.askAbove` no longer asks before it. An explicitly configured `command.askAbove` still asks directly, and a classifier that is the last scorer keeps its threshold.
+- **Approvals are bound to one authorization revision.** Review memory is keyed by the latest user message and any `/veto trust` statement, so a new request or standing statement re-reviews the same call. "Allow while unchanged" now also re-checks the runner manifests the scan read (`package.json`, `Makefile`, `pyproject.toml`, and the rest), not only the scripts, so a manifest edited while the prompt is open is reviewed again.
+- **Hardening for headless sessions and broken configs.** `withoutUi.onAsk: "allow"` no longer runs a call a classifier flagged at `askAbove`; a model refusal or measured danger still blocks. A config that cannot be parsed falls back to the built-in rules with no model decider, so its open calls ask instead of reaching a model the user never picked. A runner scan found in the rule-classified branch (a push chained with `npm test`) is now part of the review instead of being dropped.
+- **Faster and cheaper.** The git checkout root is cached per working directory, and compiled rules for a repository allowlist are cached per checkout root and rebuilt only when the session's allow patterns change.
+- **CI: `test:pack`.** The packed tarball is installed in a throwaway consumer, its default export is invoked with a stub Pi API, and the `/veto` command and `tool_call` handler are asserted to register. `npm run test:pack` runs in CI on Linux and Windows.
+
 ## 0.6.1
 
 Documentation and decision fixes after an audit of the 0.6 docs against the code.

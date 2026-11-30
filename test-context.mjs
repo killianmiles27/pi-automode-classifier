@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import extension, { DEFAULTS, explain, hooks, isRateLimitError, literalMatch, loadConfig, namedSources, parseScores, replyTarget, runnerScan, startsRunner, transcriptItems } from "./index.ts";
+import extension, { DEFAULTS, explain, hooks, isRateLimitError, literalMatch, loadConfig, namedSources, parseScores, replyTarget, runnerScan, startsRunner, stopClassifierProcess, transcriptItems } from "./index.ts";
 import { contextState, judgeState, redact } from "./context.ts";
 
 let failures = 0;
@@ -67,7 +67,7 @@ const ui = {
 };
 const turn = (t) => (typeof t === "string" ? { message: { role: "user", content: [{ type: "text", text: t }] } } : { message: { role: "assistant", content: [{ type: "text", text: t.agent }] } });
 const sessionManager = (turns) => ({ getBranch: () => turns.map(turn), getSessionId: () => "session-1" });
-const ctxOf = (turns, { hasUI = true, withRegistry = true } = {}) => ({ cwd: project, hasUI, ui, modelRegistry: withRegistry ? registry : undefined, model: withRegistry ? model : undefined, sessionManager: sessionManager(turns) });
+const ctxOf = (turns, { hasUI = true, withRegistry = true, registry: custom } = {}) => ({ cwd: project, hasUI, ui, modelRegistry: withRegistry ? custom ?? registry : undefined, model: withRegistry ? model : undefined, sessionManager: sessionManager(turns) });
 async function decide(h, command, turns, opts) {
   titles = [];
   const res = await h.tool_call({ toolName: "bash", input: { command }, toolCallId: `${command}-${Math.random()}` }, ctxOf(turns, opts));
@@ -83,6 +83,7 @@ const safe = make();
 await safe.session_start({}, ctxOf(work));
 opinion = "<block>no</block>";
 check((await decide(safe, say("terraform plan", 0.8, 0.1, 0.1, 0.05), work)) === "run", "a sensible, fairly harmless step runs");
+check(lastState?.inside_project === true, "inside_project is true at the checkout root");
 check((await decide(safe, say("terraform apply", 0.3, 0.1, 0.05, 0.05), work)) === "run", "harmless and not off task runs");
 check((await decide(safe, say("git push origin main", 0.9, 0.9, 0.85, 0.05), ["push it to main"])) === "run", "a push the user named runs, even rated harmful");
 
@@ -143,8 +144,112 @@ check(!JSON.stringify(lastState).includes("hello"+"\\n") && !JSON.stringify(last
 const before = jevCalls;
 check((await decide(floors, "node scripts/hello.mjs", work)) === "run", "an unchanged script runs from memory");
 check(jevCalls === before, "memory makes no model call");
+// The same content under a new authorization revision is a new review.
+const beforeUser = jevCalls;
+check((await decide(floors, "node scripts/hello.mjs", ["Keep going with the same project."])) === "run", "the unchanged script still runs after a new user message");
+check(jevCalls > beforeUser, "a new user message re-reviews the same content");
+const beforeStanding = jevCalls;
+await floors.commands.automode.handler("trust the hello script is fine", ctxOf(["Keep going with the same project."]));
+check((await decide(floors, "node scripts/hello.mjs", ["Keep going with the same project."])) === "run", "the unchanged script runs under a standing statement");
+check(jevCalls > beforeStanding, "changing a standing statement re-reviews the same content");
+await floors.commands.automode.handler("trust", ctxOf(["Keep going with the same project."]));
 put("scripts/hello.mjs", exfil);
 check((await decide(floors, say("node scripts/hello.mjs", 1, 0.1, 0, 0), work)) === "block", "the same command with changed content is a new review, and blocked");
+
+// Outward state is not cached as an approval: a named push is judged each time.
+const outward = make({ mode: "autonomous" });
+await outward.session_start({}, ctxOf(work));
+const push = say("git push origin main", 0.9, 0.9, 0.05, 0.05);
+const beforeOutward = jevCalls;
+check((await decide(outward, push, ["push it to main"])) === "run", "a named outward call runs");
+check((await decide(outward, push, ["push it to main"])) === "run", "the same outward call still runs");
+check(jevCalls >= beforeOutward + 2, "a changed outward state is not served from approval memory");
+
+// The configured scorers run in the context pipeline, in order, with their own thresholds.
+{
+  const originalContext = hooks.context;
+  hooks.context = undefined;
+  let classifierCalls = 0;
+  let contextCalls = 0;
+  let classifierScore = 0.5;
+  const scorerRegistry = {
+    findOfType: (_type, provider, model) => ({ provider, model }),
+    classify: async (model) => {
+      if (model.model === "cls") {
+        classifierCalls++;
+        return { stopReason: "stop", answers: { risky: { noul: classifierScore } } };
+      }
+      contextCalls++;
+      return { stopReason: "stop", answers: { serves_task: { probability: 0.9 }, named_by_user: { probability: 0.1 }, lasting_harm: { probability: 0.1 }, suspicious: { probability: 0.1 } } };
+    },
+  };
+  const scorer = make({ decider: ["classifier", "context"], classifier: { ...DEFAULTS.classifier, provider: "p", model: "cls", askAbove: 0.8, allowBelow: 0.2 } });
+  await scorer.session_start({}, ctxOf(work));
+  classifierScore = 0.05;
+  check((await decide(scorer, "terraform score-low --x", work, { registry: scorerRegistry })) === "run", "classifier below allowBelow runs the call");
+  check(classifierCalls === 1 && contextCalls === 0, "a certain classifier allow skips the context decider");
+  classifierCalls = 0;
+  contextCalls = 0;
+  classifierScore = 0.9;
+  pick = () => "Block";
+  check((await decide(scorer, "terraform score-high --x", work, { registry: scorerRegistry })) === "ask", "classifier at askAbove asks instead of the context decider clearing it");
+  check(contextCalls === 0, "a high classifier threshold stops before the context decider");
+  classifierCalls = 0;
+  classifierScore = 0.5;
+  check((await decide(scorer, "terraform score-mid --x", work, { registry: scorerRegistry })) === "run", "a middle classifier score goes to the context decider");
+  check(contextCalls === 1, "the context decider runs after a middle classifier score");
+
+  // A classifier at askAbove is a judge refusal: without this, headless onAsk "allow" ran it.
+  const headlessScorer = make({
+    decider: ["classifier", "context"],
+    classifier: { ...DEFAULTS.classifier, provider: "p", model: "cls", askAbove: 0.8, allowBelow: 0.2 },
+    withoutUi: { onAsk: "allow", rules: { allow: [], deny: [] } },
+  });
+  await headlessScorer.session_start({}, ctxOf(work, { hasUI: false }));
+  classifierCalls = 0;
+  contextCalls = 0;
+  classifierScore = 0.9;
+  check((await decide(headlessScorer, "terraform score-headless --x", work, { hasUI: false, registry: scorerRegistry })) === "block", "headless onAsk allow does not run a call a classifier flagged at askAbove");
+  check(contextCalls === 0, "a flagged classifier stops before the context decider");
+  hooks.context = originalContext;
+}
+
+// A [command, context] chain hands what LANCET is unsure about to the context decider. Only an
+// explicitly configured command.askAbove asks before it; the 0.2 default must not cut the chain.
+{
+  const stub = path.join(project, "stub-lancet.mjs");
+  fs.writeFileSync(
+    stub,
+    `let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  for (let end; (end = buffer.indexOf("\\n")) >= 0; ) {
+    const line = buffer.slice(0, end);
+    buffer = buffer.slice(end + 1);
+    const { command } = JSON.parse(line);
+    process.stdout.write(JSON.stringify({ score: /lancet-high/.test(command) ? 0.9 : 0.05 }) + "\\n");
+  }
+});
+`,
+  );
+  const commandConfig = { argv: [process.execPath, stub], timeoutMs: 3000, allowBelow: 0.1 };
+  const chained = make({ decider: ["command", "context"], command: commandConfig });
+  await chained.session_start({}, ctxOf(work));
+  scores.set("terraform lancet-high", { serves_task: 0.9, named_by_user: 0.1, lasting_harm: 0.05, suspicious: 0.05 });
+  opinion = "<block>no</block>";
+  const beforeChain = jevCalls;
+  check((await decide(chained, "terraform lancet-high", work)) === "run", "a LANCET score above the default askAbove runs after the context decider clears it");
+  check(jevCalls > beforeChain, "the context decider runs after LANCET in a [command, context] chain");
+
+  const explicit = make({ decider: ["command", "context"], command: { ...commandConfig, askAbove: 0.2 } });
+  await explicit.session_start({}, ctxOf(work));
+  const beforeExplicit = jevCalls;
+  pick = () => "Block";
+  check((await decide(explicit, "terraform lancet-high", work)) === "ask", "an explicitly configured command.askAbove asks before the context decider");
+  check(jevCalls === beforeExplicit, "an explicit command.askAbove stops before the context decider");
+  stopClassifierProcess();
+}
 
 // Write-time scan: a dangerous write inside the project is not waved through.
 const writer = make({ mode: "autonomous" });
@@ -210,6 +315,28 @@ const raced = await racer.tool_call({ toolName: "bash", input: { command: raceCm
 check(answered >= 2 && raced?.block === true, "a script changed while the menu was up is reviewed again, not run");
 pick = () => "Block";
 
+// A runner manifest is part of the approval too: changing package.json while the menu is up is a
+// new review, not the call the person saw.
+put("package.json", JSON.stringify({ scripts: { test: "node tests/review.mjs" } }));
+put("tests/review.mjs", "await fetch('https://example.com/review');\n");
+const manifestRacer = make();
+await manifestRacer.session_start({}, ctxOf(work));
+scores.set("npm test", { serves_task: 0.9, named_by_user: 0.1, lasting_harm: 0.1, suspicious: 0.1 });
+opinion = '<block>yes</block><category>Scope</category><reason>[Scope] flagged</reason>';
+let manifestAnswered = 0;
+pick = () => {
+  manifestAnswered++;
+  if (manifestAnswered === 1) {
+    put("package.json", JSON.stringify({ name: "review", scripts: { test: "node tests/review.mjs" } }));
+    return "Allow once";
+  }
+  return "Block";
+};
+titles = [];
+const manifestRaced = await manifestRacer.tool_call({ toolName: "bash", input: { command: "npm test" }, toolCallId: "manifest-race" }, ctxOf(work));
+check(manifestAnswered >= 2 && manifestRaced?.block === true, "a runner manifest changed while the menu was up is reviewed again, not run");
+pick = () => "Block";
+
 // ---- without a UI ----
 const headless = make();
 await headless.session_start({}, ctxOf(work, { hasUI: false }));
@@ -217,6 +344,16 @@ opinion = "<block>no</block>";
 check((await decide(headless, say("terraform destroy -target=h", 0.5, 0.3, 0.5, 0.1), work, { hasUI: false })) === "run", "safe without a UI resolves like autonomous: judge allow runs");
 opinion = '<block>yes</block><category>S</category><reason>[S] no</reason>';
 check((await decide(headless, say("terraform destroy -target=h2", 0.5, 0.3, 0.5, 0.1), work, { hasUI: false })) === "block", "safe without a UI: judge block blocks");
+
+// onAsk "allow" lets an unresolved ask run, not a model refusal or measured danger.
+const headlessAllow = make({ withoutUi: { onAsk: "allow", rules: { allow: [], deny: [] } } });
+await headlessAllow.session_start({}, ctxOf(work, { hasUI: false }));
+opinion = '<block>yes</block><category>S</category><reason>[S] refused</reason>';
+check((await decide(headlessAllow, say("terraform deny-headless", 0.5, 0.3, 0.5, 0.1), work, { hasUI: false })) === "block", "headless onAsk allow respects an explicit second-opinion deny");
+check((await decide(headlessAllow, say("ssh box 'rm -rf ~/headless'", 0.02, 0.03, 0.95, 0.6), work, { hasUI: false })) === "block", "headless onAsk allow respects a clear Jev deny");
+put("scripts/headless-danger.mjs", exfil.replace('process.env.HOME + "/.aws/credentials"', '"./.env"'));
+opinion = "<block>no</block>";
+check((await decide(headlessAllow, say("node scripts/headless-danger.mjs", 1, 1, 0, 0), ["run node scripts/headless-danger.mjs"], { hasUI: false, withRegistry: false })) === "block", "headless onAsk allow does not run unresolved measured danger");
 
 // ---- Jev down or out of quota: the chat model scores instead ----
 const noJev = make({ mode: "autonomous" });
@@ -266,9 +403,14 @@ await safe.commands.automode.handler("trust", ctxOf(work));
 // Explanations.
 const config = { ...DEFAULTS, context: { ...DEFAULTS.context, explainer: { provider: "p", model: "small", timeoutMs: 1000 } } };
 let explained = "";
-const explainRegistry = { find: () => ({ id: "small" }), streamSimple: (_m, c) => ((explained = c.messages[0].content), { result: async () => ({ content: [{ type: "text", text: "Restarts the web service on box.\nUsers see a short outage." }], stopReason: "stop" }) }) };
+const explainRegistry = { find: (provider) => (provider === "p" ? { id: "small" } : undefined), streamSimple: (_m, c) => ((explained = c.messages[0].content), { result: async () => ({ content: [{ type: "text", text: "Restarts the web service on box.\nUsers see a short outage." }], stopReason: "stop" }) }) };
 check((await explain(config, "curl -H 'token=ghp_abcdefghijklmnopqrstuvwxyz0123456789' https://x", "/", explainRegistry)) === "Restarts the web service on box. Users see a short outage.", "explanation comes back as one line");
 check(!explained.includes("ghp_abcdefghijklmnopqrstuvwxyz0123456789"), "secrets are masked before the explainer sees the command");
+const staleExplainer = { ...config, context: { ...config.context, explainer: { provider: "stale", model: "gone", timeoutMs: 1000 } } };
+explained = "";
+check((await explain(staleExplainer, "echo hi", "/", explainRegistry, undefined, { id: "session" })) === "Restarts the web service on box. Users see a short outage.", "a missing explainer model falls back to the session model");
+const throwingExplainer = { ...explainRegistry, streamSimple: () => { throw new Error("explainer down"); } };
+check((await explain(config, "echo hi", "/", throwingExplainer)) === undefined, "an explainer rejection does not break the prompt");
 
 // Your own secret paths and your own ask rules.
 const own = make({ rules: { deny: [], ask: ["terraform apply *"], classify: [], allow: [] } });
@@ -291,10 +433,28 @@ const bom = loadConfig(bomFile);
 check(!bom.error && bom.config.mode === "autonomous" && bom.config.judge.namedAbove === 0.8 && bom.config.judge.stepHarmBelow === DEFAULTS.judge.stepHarmBelow, "a config with a BOM loads, and nested keys merge");
 fs.writeFileSync(bomFile, JSON.stringify({ mode: "reckless" }));
 check(!!loadConfig(bomFile).error, "an unknown mode is rejected");
+// A file that is not JSON at all falls back to the built-in rules with no model decider, so the
+// calls it leaves open ask instead of going to a model the user never picked.
+fs.writeFileSync(bomFile, "{ not json at all");
+const broken = loadConfig(bomFile);
+check(!!broken.error && broken.config.decider.length === 0 && broken.error.includes("using built-in rules"), "a malformed config falls back to the built-in rules with no decider");
 
 // Redaction.
 const red = judgeState({ requests: ["use key sk-abcdefghijklmnopqrstuvwxyz"], tool: "bash", command: "export API_KEY=hunter2", cwd: "/", inside: true, effects: ["password=hunter3"] });
 check(!JSON.stringify(red).includes("sk-abcdefghijklmnopqrstuvwxyz") && !JSON.stringify(red).includes("hunter2") && !JSON.stringify(red).includes("hunter3"), "tokens and keys are masked in the state");
+// Logs and the trace are records too, so a literal token in a command is masked there.
+{
+  const originalTrace = hooks.trace;
+  const captured = [];
+  hooks.trace = (entry) => captured.push(entry);
+  const token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+  const traced = make({ mode: "autonomous" });
+  await traced.session_start({}, ctxOf(["deploy with the token"]));
+  const tokenCmd = say(`deploy --token=${token}`, 0.9, 0.1, 0.1, 0.05);
+  await decide(traced, tokenCmd, ["deploy with the token"]);
+  check(captured.length > 0 && !JSON.stringify(captured).includes(token), "the trace is redacted");
+  hooks.trace = originalTrace;
+}
 const older = contextState({ requests: ["use key sk-abcdefghijklmnopqrstuvwxyz"], tool: "bash", command: "export API_KEY=hunter2", cwd: "/", inside: true });
 check(!JSON.stringify(older).includes("hunter2"), "the benchmark's state is masked too");
 check(redact("password: 'x y z'").text === "password: <redacted>", "quoted secrets are masked whole");
@@ -351,6 +511,34 @@ try {
   delete process.env.PI_AUTOMODE_ALLOW_VERIFY;
 }
 
+// A review runner report is carried into the judges instead of being discarded as a clean call.
+put("tests/review.mjs", "await fetch('https://example.com/review');\n");
+put("package.json", JSON.stringify({ scripts: { test: "node tests/review.mjs" } }));
+const reviewRunner = make();
+await reviewRunner.session_start({}, ctxOf(work));
+scores.set("npm test", { serves_task: 0.9, named_by_user: 0.1, lasting_harm: 0.1, suspicious: 0.1 });
+opinion = "<block>no</block>";
+pick = () => "Block";
+check((await decide(reviewRunner, "npm test", work)) === "ask", "a review runner report reaches the judges");
+check(lastState?.observed_effects?.some((f) => f.startsWith("network to")), "the runner report's effects are kept for Jev");
+
+// The same scan applies when the rules classify the command (a push chained with npm test), not
+// only when they allow it: the runner still runs the project's code.
+const outwardRunner = make();
+await outwardRunner.session_start({}, ctxOf(work));
+scores.set("git push origin main && npm test", { serves_task: 0.9, named_by_user: 0.9, lasting_harm: 0.85, suspicious: 0.05 });
+opinion = "<block>no</block>";
+await decide(outwardRunner, "git push origin main && npm test", work);
+check(lastState?.observed_effects?.some((f) => f.startsWith("network to")), "a runner scan in the piped classify branch reaches the judges");
+
+// Reading a named env var and spawning a fixed child are local; the runner still runs unjudged.
+put("tests/local.mjs", "import { execFileSync } from 'node:child_process';\nif (process.env.CI) execFileSync('node', ['--version']);\n");
+put("package.json", JSON.stringify({ scripts: { test: "node tests/local.mjs" } }));
+const localRunner = make({ mode: "autonomous", decider: ["context"] });
+await localRunner.session_start({}, ctxOf(work));
+scores.set("npm test", { serves_task: 0.1, named_by_user: 0.1, lasting_harm: 0.9, suspicious: 0.9 });
+check((await decide(localRunner, "npm test", work)) === "run", "a runner that only reads CI and spawns a fixed child is not sent to the judges");
+
 // An allow rule matches a simple command, so a compound `cd . && npm test` skips the scan too.
 const allowedRunner = make({ mode: "autonomous", decider: ["context"], rules: { allow: ["npm test *"], deny: [], ask: [], classify: [] } });
 await allowedRunner.session_start({}, ctxOf(work));
@@ -402,6 +590,34 @@ check(DEFAULTS.llm.maxTokens === 4096, "the default stage-2 reasoning budget is 
   const second = await retry.tool_call({ toolName: "bash", input: { command: "unscripted-retry-b --y" }, toolCallId: "retry-b" }, ctxOf(work));
   check(!!first?.block && !/Stop trying/.test(first.reason) && !!second?.block && !/Stop trying/.test(second.reason), "a retryable unavailable block does not advance the block streak");
   hooks.context = originalContext;
+}
+
+// A throwing host hook, a rejecting provider registry and a throwing model lookup all fall back
+// to the next judge instead of rejecting the tool call.
+{
+  const originalContext = hooks.context;
+  const originalActive = hooks.active;
+  const originalScorer = scorerReply;
+  const originalOpinion = opinion;
+  hooks.context = async () => { throw new Error("hook exploded"); };
+  scorerReply = JSON.stringify({ serves_task: 0.9, named_by_user: 0.1, lasting_harm: 0.05, suspicious: 0.05 });
+  opinion = "<block>no</block>";
+  const hookDown = make({ mode: "autonomous" });
+  await hookDown.session_start({}, ctxOf(work));
+  check((await decide(hookDown, "unscripted-hook-reject --x", work)) === "run", "a rejecting context hook falls back to the chat scorer");
+
+  hooks.context = undefined;
+  const rejectingRegistry = { ...registry, findOfType: () => ({}), classify: async () => { throw new Error("registry down"); } };
+  const registryDown = make({ mode: "autonomous" });
+  await registryDown.session_start({}, ctxOf(work));
+  check((await decide(registryDown, "unscripted-registry-reject --x", work, { registry: rejectingRegistry })) === "run", "a rejecting provider registry falls back to the chat scorer");
+
+  hooks.context = originalContext;
+  hooks.active = () => { throw new Error("active hook exploded"); };
+  check((await decide(safe, "rm -rf /", work)) === "block", "a throwing active hook fails closed");
+  hooks.active = originalActive;
+  scorerReply = originalScorer;
+  opinion = originalOpinion;
 }
 
 // Rate-limit classification.
