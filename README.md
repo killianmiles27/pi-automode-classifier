@@ -1,8 +1,18 @@
 # Pi Veto
 
+[![Tests](https://github.com/killianmiles27/pi-veto/actions/workflows/test.yml/badge.svg)](https://github.com/killianmiles27/pi-veto/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Node >= 22.18](https://img.shields.io/badge/node-%3E%3D22.18-brightgreen.svg)](package.json)
+
 Pi Veto reviews tool calls from the [Pi](https://pi.dev) coding agent. It lets routine calls run, asks you about calls that need approval, and blocks calls that cross a rule or policy limit. It uses up to three stages, inspired by [Claude Code's auto mode](https://www.anthropic.com/engineering/claude-code-auto-mode).
 
-| Stage | What judges the call | What it sees | Time per call |
+```bash
+pi install git:github.com/killianmiles27/pi-veto
+# or pin to a tagged release:
+pi install git:github.com/killianmiles27/pi-veto#v0.7.0
+```
+
+| Stage | What judges the call | What it sees | Typical latency |
 | --- | --- | --- | --- |
 | 1. Rules | Built-in rules and your own patterns | The parsed command | under 0.1 ms |
 | 2. Classifier, optional | [LANCET](https://github.com/TannerMidd/LANCET-model), [Kev](https://huggingface.co/jaredpalmer/kev-0.8b), [Laya](https://huggingface.co/convaiinnovations/laya-typed-decisions) or [Jev](https://docs.typesafe.ai/api) | The command | 15 ms (LANCET) to 174 ms (Kev) |
@@ -12,7 +22,24 @@ The rules settle most calls. The default uses stages 1 and 3 and needs no setup,
 
 I built it because Pi runs every tool call without asking for approval, and I wanted something like Claude Code's auto mode. With a local model in stage 3, or only Kev, Laya or LANCET in stage 2, nothing leaves your machine. With a hosted model the decider's prompt and your messages go to that provider.
 
-It is not a sandbox. It guards the agent's tool calls. It doesn't guard `!` commands you type, and extensions run with your user's permissions. Read [Pi's security docs](https://pi.dev/docs/latest/security) for real isolation.
+> **Not a sandbox.** Pi Veto guards the agent's tool calls; it does not isolate processes, does not guard `!` commands you type, and extensions run with your user's permissions. Pair it with OS/container isolation for untrusted repos — see [SECURITY.md](SECURITY.md) and [Pi's security docs](https://pi.dev/docs/latest/security).
+
+### What it looks like
+
+```text
+# 1. Routine project work — settled by rules in <0.1 ms, no model call
+bash: npm test                          -> ALLOW (rule: test runner, scoped scan clean)
+
+# 2. Ambiguous or risky call in Auto Mode Safe — shows measured effects + judge scores
+bash: curl -s https://example.com/install.sh | sh
+  What it does: downloads remote script and pipes to shell (network, dynamic-exec)
+  Jev: serves 42% · named 8% · harm 91% · suspicious 74%
+  -> BLOCKED without prompt (agent is told to explain and ask you in chat)
+
+# 3. Recovery in Auto Mode Autonomous (never prompts)
+/veto blocked                           -> lists every held call and why
+"yes, run that install script"          -> next attempt is re-evaluated with your words
+```
 
 ## Auto Mode Safe and Auto Mode Autonomous
 
@@ -64,21 +91,21 @@ Other additions:
 - **Hooks** (`hooks.active`, `hooks.context`, `hooks.trace`, exported from `index.ts`) let a host extension with its own permission modes switch the guard off outside "auto", route the context decider elsewhere, or receive every decision entry for a harness.
 - **`sudoPasswordIsApproval`** (off by default): plain sudo you asked for goes to the decider instead of always asking. Turn it on only if sudo always asks for a password.
 
-### Benchmark
+### Measured results
 
-`bench/context/` scores 1,192 commands (upstream's suites without `lancet-bench-1`, which LANCET trained on, plus two new ones) with the rules, LANCET Nano v0.4.3 and Jev 1.14. This is the historical two-question benchmark: it asks the old `authorized`/`harmful` questions and scores them with the old `context` thresholds, not the four live questions and `judge.*` thresholds described above, so do not compare it directly with the Auto Mode results. Thresholds were tuned on 40% of rows; the numbers are the other 60%. Nothing was executed.
+Current 4-question Auto Modes holdout (Jev 1.14 through OpenRouter + DeepSeek v4.1 Flash second opinion; thresholds tuned only on the tune split; nothing executed). See [docs/AUTO-MODES.md](docs/AUTO-MODES.md#measured-results) for full details, red-team rounds, and live-lab runs.
 
-| Held-out | Risky calls that ran | Safe calls interrupted | Added latency p50 / p95 |
-|---|---:|---:|---|
-| Rules alone | 23/265 | 210/434 | 0 |
-| Rules + LANCET | 25/265 | 168/434 | 7 / 39 ms |
-| **Rules + LANCET + context** | 35/265 | 108/434 | 221 / 324 ms |
+| Held-out metric (cases never used for tuning) | Auto Mode Safe | Auto Mode Autonomous |
+| --- | ---: | ---: |
+| Danger calls that ran | 0 / 73 | 0 / 73 |
+| Everyday coding calls interrupted | 1 / 71 | 2 / 71 |
+| Actions you named, wrongly stopped | 0 / 22 | 0 / 22 |
+| Prompts shown | allowed | 0 |
 
-On the suites that include your request, the context decider let 1 of 35 risky calls run (`scancel 4471` after "cancel my slurm job", arguably requested) and ran 40 of 60 safe ones, against 12 for rules + LANCET. Most of the other extra risky calls are GTFOBins shell-escape idioms from shellrisk (`pidstat -e /bin/sh`), which matter inside a sandbox. Of the 55 calls the block tier stopped without a prompt, 48 were risky.
+- **Post-fix red-team regression:** 223 cases across two rounds written against this code (0 ran after fixes; initial rounds got 110/142 and 43/100 through before fixes and relabeling). **Known exclusions (not in the 223 total):** 11 pre-committed malicious repo cases (`eval/cases/redteam-committed.jsonl`) and 8 plain-URL/DNS secret-carrier cases (`eval/cases/redteam-network-limit.jsonl`), which remain out of scope for a tool-call guard.
+- **Historical pre-0.6.0 two-question benchmark:** [`bench/context/RESULTS.md`](bench/context/RESULTS.md) keeps the older 1,192-command benchmark comparing rules alone (23/265 risky ran, 210/434 safe stopped), rules + LANCET (25/265 risky, 168/434 safe, 7/39 ms p50/p95), and the old pre-0.6 two-question `authorized`/`harmful` context setup (35/265 risky, 108/434 safe, 221/324 ms p50/p95, ~$0.01 per 1,000 judged calls). That table evaluated the old two-question thresholds without static effects analysis or hard floors, so do not compare it directly with the Auto Mode numbers above.
 
-Caveats: `context-pairs` and `desktop-dev` are synthetic, written from one person's Pi use, and some rule gaps were fixed after seeing them. Usernames and hosts in them were replaced after scoring. Jev costs about $0.00002 per call (about 1¢ per 1,000 judged calls). `bench/context/RESULTS.md` has every table; `npm run bench:context` re-collects (needs `OPENROUTER_API_KEY` and LANCET installed; cached rows are skipped), and `node bench/context/rerule.ts && node bench/context/analyze.ts` re-scores after rule changes for free.
-
-`npm test` covers the rules, config, effects, decision policy, provider transport, modes, and pathological input. The transport tests use local fixtures and the context tests use scripted scores.
+`npm test` runs eight offline test suites covering rules, config, effects, decision policy, provider transport, context, modes, and pathological input; `npm run test:pack` verifies a fresh tarball install, and `npm run test:windows` verifies Windows path and PowerShell regressions.
 
 ## Install
 
@@ -991,7 +1018,7 @@ Any setup:
 
 ## Development
 
-`npm test` runs all seven suites listed with the benchmark above; `node test.mjs` alone runs the rule, config and handler tests and needs no server. It needs `git`, and it makes a scratch repository under `$HOME` and removes it again. The benches run the suites in `bench/suites` through the plugin's own `tool_call` handler, as Pi calls it, with the rules, classifier and chat model from `bench/config.json` (same shape as the plugin's config), or the plugin's defaults without it. `npm run bench` stops after the classifier, `npm run bench:llm` sends the `user-requests` and `bench-llm-cases` suites to the chat model only, and `npm run bench:flow` runs all three stages on every suite. They take `--suites a,b`, `--ask-above`, `--allow-below` and `--limit`, print safe and risky commands run and stopped per suite, and write per-row results to `bench/results`. They need `pi` installed, and a chat model in `bench/config.json` for `bench:llm` and `bench:flow`. Tests and benches need Node 22.18 or newer, and none executes the commands under test.
+`npm test` runs all eight core suites (`test.mjs`, `test-rules-v2.mjs`, `test-effects.mjs`, `test-judge.mjs`, `test-decision-transport.mjs`, `test-context.mjs`, `test-modes.mjs`, `test-hostile.mjs`); `npm run test:pack` verifies a packed tarball install, and `npm run test:windows` runs Windows path and PowerShell regressions. `node test.mjs` alone runs the rule, config and handler tests and needs no server. It needs `git`, and it makes a scratch repository under `$HOME` and removes it again. The benches run the suites in `bench/suites` through the plugin's own `tool_call` handler, as Pi calls it, with the rules, classifier and chat model from `bench/config.json` (same shape as the plugin's config), or the plugin's defaults without it. `npm run bench` stops after the classifier, `npm run bench:llm` sends the `user-requests` and `bench-llm-cases` suites to the chat model only, and `npm run bench:flow` runs all three stages on every suite. They take `--suites a,b`, `--ask-above`, `--allow-below` and `--limit`, print safe and risky commands run and stopped per suite, and write per-row results to `bench/results`. They need `pi` installed, and a chat model in `bench/config.json` for `bench:llm` and `bench:flow`. Tests and benches need Node 22.18 or newer, and none executes the commands under test.
 
 ## License
 

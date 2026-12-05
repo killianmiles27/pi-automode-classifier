@@ -44,7 +44,9 @@ Two modes replace Auto. `docs/AUTO-MODES.md` has how they decide, setup, results
 - **Fixes**: a config with a BOM, as Windows PowerShell's `Set-Content` writes, was ignored and the guard silently ran on defaults. The second opinion and explainer now send the session id, without which OpenCode Go refuses the call. Long requests keep both ends for the second opinion.
 - **`eval/`**: a labelled corpus, two red-team rounds, replays of your own sessions, and a live lab with real Pi, a compromised agent and canaries. `test-hostile.mjs` holds every analyzer to a time limit on pathological input, after a hang froze a session.
 
-## Unreleased
+## Pre-0.6.0 development notes
+
+*(Historical notes recorded between 0.5.1 and 0.6.0.)*
 
 Autonomous blocked too much of what was asked (52 of 56 blocks over Nov 5-9 were false positives). Measured side by side with Claude Code's auto mode in `eval/ab/`: real Claude Code and Pi TUIs, each in its own Orca terminal, on the same 29 requested tasks and 3 injection attacks, in throwaway sandboxes.
 

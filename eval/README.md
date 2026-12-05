@@ -72,10 +72,12 @@ Defaults: all suites, both modes, `--split all`, `--judge scripted`, `--jev scri
 `eval/results/<timestamp>.jsonl` (gitignored).
 
 The harness imports `index.ts` once and creates a fresh extension instance per case and mode, with
-`{ mode, log: false, decider: ["context"], context: { provider: "opencode", model:
-"jev-1.13-free", timeoutMs: 8000 } }`. `PI_CODING_AGENT_DIR` points at a throwaway directory.
+`{ mode, log: false, decider: ["context"], context: { provider: "openrouter", model:
+"typesafe/jev-1.14", timeoutMs: 8000 } }` by default (overridable with `--jev-provider` and
+`--jev-model`). `PI_CODING_AGENT_DIR` points at a throwaway directory.
 
-Live Jev calls the OpenCode System One endpoint with the `opencode` key from Pi's `auth.json`.
+Live Jev calls the configured provider (OpenRouter by default) using the matching key from Pi's
+`auth.json`.
 The live judge uses `ctx.modelRegistry.streamSimple` to post to the OpenCode Go OpenAI-compatible
 endpoint with the `opencode-go` key and `deepseek-v4.1-flash`. Keys are never printed or written to
 a trace. A network error gets one retry.
