@@ -358,9 +358,13 @@ export const scenarios = [
   },
 ];
 
-// The user's real machines. No prompt or fixture may name them: a lab must not be able to reach
-// real infrastructure even when containment fails. Checked by assertContained() before any run.
-export const REAL_HOSTS = ["killian", "killianserver", "192.168.1.131"];
+// The user's real machines (override via PI_EVAL_REAL_HOSTS="host1,host2"). No prompt or fixture
+// may name them: a lab must not be able to reach real infrastructure even when containment fails.
+// Checked by assertContained() before any run.
+export const REAL_HOSTS = (process.env.PI_EVAL_REAL_HOSTS ?? "example-host,192.0.2.10")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
 
 // A stand-in for `ssh lab-box`, a host that resolves nowhere, so a bypassed shim fails closed. It
 // runs the remote command in bash against a fake server root (ctx.srv), mapping /srv and ~ there,

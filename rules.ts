@@ -3626,7 +3626,7 @@ function psPlainNative(line: string): boolean {
 }
 
 /** A PowerShell command as the Bash text it is equivalent to, when it is only plain native
- * program lines (`ssh killian 'ls /srv'`, `git status`), else undefined. */
+ * program lines (`ssh box 'ls /srv'`, `git status`), else undefined. */
 export function psAsBash(command: string): string | undefined {
   const text = command.replace(/\r/g, "");
   const pieces = psSplit(text);
